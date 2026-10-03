@@ -15,14 +15,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
 
-WHISPER_MODEL_SIZE = "base"
+# "tiny" - Render's free plan has only 512MB RAM for the whole process, and "base" plus its
+# runtime (ctranslate2/onnxruntime) was pushing it over that and getting OOM-killed (the
+# process restarting with no Python traceback, right after each transcription, is the
+# signature of that - not an application error). "tiny" trades some accuracy for a much
+# smaller footprint; cpu_threads=1 avoids ctranslate2 allocating a scratch buffer per thread.
+WHISPER_MODEL_SIZE = "tiny"
 
 
 @lru_cache
-def _model() -> "WhisperModel":
+def _model() -> WhisperModel:
     from faster_whisper import WhisperModel
 
-    return WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+    return WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8", cpu_threads=1)
 
 
 def transcribe_audio_bytes(data: bytes, suffix: str) -> str:
