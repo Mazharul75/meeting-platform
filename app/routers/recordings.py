@@ -1,6 +1,8 @@
 """Recording API (start, upload-url, complete, finish), library, playback, download, delete."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import uuid
 
@@ -12,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import utcnow
 from app.config import get_settings
-from app.db import get_db
+from app.db import get_db, get_sessionmaker
 from app.deps import current_user
 from app.models import Meeting, Recording, RecordingPart, User
 from app.security import permissions as perm
@@ -23,6 +25,7 @@ from app.services.storage import EXT_BY_MIME, Storage, StorageError, get_storage
 from app.templating import templates
 
 router = APIRouter()
+log = logging.getLogger("app")
 
 MAX_PARTS = 500
 MAX_PART_BYTES_HARD = 50 * 1024 * 1024  # the free storage limit; the bucket enforces 45 MB
@@ -347,6 +350,7 @@ async def recording_view(
             "transcript_config": {
                 "url": f"/recordings/{recording.id}/transcript",
                 "recordingId": str(recording.id),
+                "status": recording.transcript_status,
             },
             "player_config": {
                 "recordingId": str(recording.id),
@@ -412,41 +416,66 @@ async def part_download(
 # ----------------------------------------------------------------------------- transcript
 
 
+_transcribing: set[uuid.UUID] = set()  # recordings being transcribed by this process right now
+_background_tasks: set[asyncio.Task[None]] = set()  # strong refs so a running job is never garbage-collected
+
+
+async def _run_transcript(
+    recording_id: uuid.UUID, actor_id: uuid.UUID, storage: Storage, paths: list[str], ext: str
+) -> None:
+    """Runs in the background. The CPU-heavy Whisper call goes to a worker thread so the
+    server keeps answering requests (including Render's health check, which restarts the
+    whole service if it goes quiet for about a minute)."""
+    text: str | None = None
+    try:
+        try:
+            pieces: list[str] = []
+            for path in paths:
+                data = await storage.get_bytes(path)
+                pieces.append(await asyncio.to_thread(transcription.transcribe_audio_bytes, data, f".{ext}"))
+            text = " ".join(p for p in pieces if p).strip() or "(no speech detected)"
+        except Exception:
+            log.exception("transcript failed", extra={"recording_id": str(recording_id)})
+        async with get_sessionmaker()() as db:
+            recording = (await db.execute(select(Recording).where(Recording.id == recording_id))).scalar_one_or_none()
+            if recording is not None:
+                recording.transcript_status = "ready" if text is not None else "failed"
+                if text is not None:
+                    recording.transcript_text = text
+                    await audit.log(
+                        db, "recording.transcript", actor=actor_id, target_type="recording", target_id=recording.id
+                    )
+                await db.commit()
+    finally:
+        # Only now: until the result is saved, a poll must still see this job as running.
+        _transcribing.discard(recording_id)
+
+
 @router.post("/recordings/{recording_id}/transcript", response_model=None)
 async def generate_transcript(
-    request: Request,
     recording_id: uuid.UUID,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ) -> Response:
-    """Host/admin only. Free, open-source transcription (no third-party API) run on the
-    verified recording parts, in order. Runs synchronously - fine for a short meeting."""
+    """Host/admin only. Starts free, open-source transcription (no third-party API) of the
+    verified parts, in order, in the background. The page polls GET for the result."""
     ratelimit.enforce(f"transcribe:{user.id}", 6, 3600)
     recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
     if recording.status not in ("ready", "partial"):
         return _json_error(409, "no_recording")
+    if recording.id in _transcribing:
+        return JSONResponse({"status": "processing"}, status_code=202)
+    paths = [p.storage_path for p in sorted(recording.parts, key=lambda p: p.part_number) if p.status == "verified"]
     recording.transcript_status = "processing"
     await db.commit()
-    ext = EXT_BY_MIME[recording.mime_type]
-    pieces: list[str] = []
-    try:
-        for part in sorted(recording.parts, key=lambda p: p.part_number):
-            if part.status != "verified":
-                continue
-            data = await storage.get_bytes(part.storage_path)
-            pieces.append(transcription.transcribe_audio_bytes(data, f".{ext}"))
-    except (StorageError, OSError, RuntimeError) as exc:
-        recording.transcript_status = "failed"
-        await db.commit()
-        raise HTTPException(status_code=503, detail="Could not generate the transcript right now.") from exc
-    recording.transcript_text = " ".join(p for p in pieces if p).strip() or "(no speech detected)"
-    recording.transcript_status = "ready"
-    await audit.log(
-        db, "recording.transcript", actor=user.id, target_type="recording", target_id=recording.id, request=request
+    _transcribing.add(recording.id)
+    task = asyncio.create_task(
+        _run_transcript(recording.id, user.id, storage, paths, EXT_BY_MIME[recording.mime_type])
     )
-    await db.commit()
-    return JSONResponse({"status": "ready", "text": recording.transcript_text})
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return JSONResponse({"status": "processing"}, status_code=202)
 
 
 @router.get("/recordings/{recording_id}/transcript", response_model=None)
@@ -455,8 +484,16 @@ async def get_transcript(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    # Look at the running-jobs set BEFORE reading the row: a job removes itself only after saving
+    # its result, so "not running" here guarantees the read below already sees that result.
+    running = recording_id in _transcribing
     recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
-    return JSONResponse({"status": recording.transcript_status, "text": recording.transcript_text})
+    status = recording.transcript_status
+    if status == "processing" and not running:
+        # The job was lost (the server restarted mid-way) - let the user start it again.
+        recording.transcript_status = status = "failed"
+        await db.commit()
+    return JSONResponse({"status": status, "text": recording.transcript_text})
 
 
 @router.delete("/recordings/{recording_id}", response_model=None)

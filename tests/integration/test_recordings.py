@@ -223,6 +223,29 @@ async def test_rate_limit_on_upload_urls(login_as, make_user, make_meeting):
     assert 429 in codes
 
 
+async def _wait_for_transcript(c, rid, tries=100):
+    import asyncio
+
+    for _ in range(tries):
+        got = (await c.get(f"/recordings/{rid}/transcript")).json()
+        if got["status"] != "processing":
+            return got
+        await asyncio.sleep(0.05)
+    raise AssertionError("transcript never finished")
+
+
+async def _recording_with_two_parts(login_as, make_user, make_meeting, session, storage):
+    host, inv, other, admin = (await make_user("h@x.com"), await make_user("i@x.com"), await make_user("o@x.com"),
+                               await make_user("a@x.com", "admin"))
+    m = await make_meeting(host, [inv])
+    hc = await login_as(host)
+    rid = (await start(hc, m)).json()["recording_id"]
+    await put_and_complete(hc, session, storage, rid, 1, b"a" * 100, 3000)
+    await put_and_complete(hc, session, storage, rid, 2, b"b" * 100, 3000)
+    await hc.post(f"/api/recordings/{rid}/finish", headers=H(hc), json={"parts_expected": 2})
+    return rid, hc, await login_as(inv), await login_as(other), await login_as(admin)
+
+
 async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_meeting, session, storage, monkeypatch):
     calls = []
 
@@ -233,37 +256,71 @@ async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_
     from app.routers import recordings as recordings_router
 
     monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", fake_transcribe)
-
-    host, inv, other, admin = (await make_user("h@x.com"), await make_user("i@x.com"), await make_user("o@x.com"),
-                               await make_user("a@x.com", "admin"))
-    m = await make_meeting(host, [inv])
-    hc = await login_as(host)
-    rid = (await start(hc, m)).json()["recording_id"]
-    await put_and_complete(hc, session, storage, rid, 1, b"a" * 100, 3000)
-    await put_and_complete(hc, session, storage, rid, 2, b"b" * 100, 3000)
-    await hc.post(f"/api/recordings/{rid}/finish", headers=H(hc), json={"parts_expected": 2})
-    ic, oc, ac = await login_as(inv), await login_as(other), await login_as(admin)
+    rid, hc, ic, oc, ac = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
 
     for c, code in ((ic, 403), (oc, 404)):
         assert (await c.post(f"/recordings/{rid}/transcript", headers=H(c))).status_code == code
 
     r = await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
-    assert r.status_code == 200, r.text
-    assert r.json() == {"status": "ready", "text": "hello from the fake model hello from the fake model"}
+    assert r.status_code == 202 and r.json() == {"status": "processing"}  # runs in the background
+    done = await _wait_for_transcript(hc, rid)
+    assert done == {"status": "ready", "text": "hello from the fake model hello from the fake model"}
     assert len(calls) == 2  # one call per verified part, in order
 
     for c, code in ((hc, 200), (ac, 200), (ic, 403), (oc, 404)):
-        g = await c.get(f"/recordings/{rid}/transcript")
-        assert g.status_code == code
-    assert (await hc.get(f"/recordings/{rid}/transcript")).json() == {
-        "status": "ready",
-        "text": "hello from the fake model hello from the fake model",
-    }
+        assert (await c.get(f"/recordings/{rid}/transcript")).status_code == code
     rec = (await session.execute(select(Recording))).scalar_one()
     await session.refresh(rec)
     assert rec.transcript_status == "ready"
     actions = [a for (a,) in (await session.execute(select(AuditLog.action))).all()]
     assert "recording.transcript" in actions
+
+
+async def test_transcript_runs_off_the_event_loop(login_as, make_user, make_meeting, session, storage, monkeypatch):
+    # The blocking Whisper call must run in a worker thread - on the main thread it freezes the
+    # whole server, so Render's health check times out and restarts the service.
+    import threading
+
+    seen = []
+
+    def fake_transcribe(data, suffix):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return "x"
+
+    from app.routers import recordings as recordings_router
+
+    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", fake_transcribe)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    await _wait_for_transcript(hc, rid)
+    assert seen == [False, False]
+
+
+async def test_transcript_failure_is_reported_and_can_be_retried(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    from app.routers import recordings as recordings_router
+
+    def boom(data, suffix):
+        raise RuntimeError("model blew up")
+
+    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", boom)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    assert (await _wait_for_transcript(hc, rid))["status"] == "failed"
+
+    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", lambda d, s: "second try")
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    assert (await _wait_for_transcript(hc, rid)) == {"status": "ready", "text": "second try second try"}
+
+
+async def test_lost_transcript_job_is_reported_as_failed(login_as, make_user, make_meeting, session, storage):
+    # "processing" in the database but no job running here = the server restarted mid-way.
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    rec = (await session.execute(select(Recording))).scalar_one()
+    rec.transcript_status = "processing"
+    await session.commit()
+    assert (await hc.get(f"/recordings/{rid}/transcript")).json()["status"] == "failed"
 
 
 async def test_transcript_refused_until_a_recording_exists(login_as, make_user, make_meeting, session):
