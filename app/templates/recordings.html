@@ -9,6 +9,10 @@
     <input type="search" id="recording-search" class="form-control" placeholder="Search recordings" aria-label="Search recordings">
   </div>
 </div>
+<div id="transcript-results" class="card ticks mb-3 d-none" aria-live="polite"><div class="card-body">
+  <h2 class="fs-6 mb-2"><svg class="icon"><use href="#i-doc"/></svg>Found in transcripts</h2>
+  <ul id="transcript-results-list" class="list-unstyled mb-0"></ul>
+</div></div>
 <div hx-get="/recordings" hx-trigger="every 10s" hx-swap="innerHTML" id="recordings-list">
   {% include "_recordings_table.html" %}
 </div>
