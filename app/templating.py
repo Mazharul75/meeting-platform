@@ -74,7 +74,22 @@ def fmt_bytes(n: int | None) -> str:
     return f"{size:.1f} GB"
 
 
+_RECORDING_STATUS = {
+    "recording": "Recording",
+    "uploading": "Saving…",
+    "ready": "Ready",
+    "partial": "Partly saved",
+    "failed": "Failed",
+}
+
+
+def recording_status(status: str) -> str:
+    """Readable label for a recording's status column."""
+    return _RECORDING_STATUS.get(status, status.capitalize())
+
+
 templates.env.filters["dt"] = fmt_dt
+templates.env.filters["recording_status"] = recording_status
 templates.env.filters["duration"] = fmt_duration
 templates.env.filters["filesize"] = fmt_bytes
 templates.env.globals["static"] = static_url
