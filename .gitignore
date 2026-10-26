@@ -23,3 +23,11 @@ _specs/
 *.pdf
 Meeting_Platform_MVP_Build_Plan.pdf
 .shots/
+
+# transcription worker: local secret and environment
+transcriber_worker/worker_token.txt
+transcriber_worker/cloudflared.exe
+eval_output/
+
+# local work report and screenshots (never commit)
+_report/
