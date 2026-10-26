@@ -6,7 +6,7 @@
     <tr>
       <td><a href="/recordings/{{ r.id }}"><svg class="icon"><use href="{{ '#i-video' if r.meeting.mode == 'online' else '#i-users' }}"/></svg>{{ r.meeting.title }}</a></td>
       <td>{{ 'Online' if r.meeting.mode == 'online' else 'In-person' }}</td>
-      <td><span class="pill pill-{{ r.status }}">{{ r.status }}</span></td>
+      <td><span class="pill pill-{{ r.status }}">{{ r.status | recording_status }}</span></td>
       <td>{{ r.total_duration_ms | duration }}</td>
       <td>{{ r.total_bytes | filesize }}</td>
       <td>{{ r.created_at | dt(current_user.timezone, false) }}</td>

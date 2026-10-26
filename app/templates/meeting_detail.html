@@ -76,7 +76,7 @@
         {% for r in recordings %}
         <li class="list-group-item px-0 d-flex justify-content-between">
           <a href="/recordings/{{ r.id }}">{{ r.created_at | dt(tz, false) }}</a>
-          <span class="pill pill-{{ r.status }}">{{ r.status }}</span>
+          <span class="pill pill-{{ r.status }}">{{ r.status | recording_status }}</span>
         </li>
         {% endfor %}
       </ul>
