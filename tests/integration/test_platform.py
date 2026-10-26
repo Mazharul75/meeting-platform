@@ -29,10 +29,17 @@ def test_migration_matches_models_and_creates_all_tables(tmp_path):
 
 
 def test_migration_enables_rls_on_every_table():
-    src = open("alembic/versions/0001_initial.py", encoding="utf-8").read()
-    listed = set(re.search(r"TABLES = \[(.*?)\]", src, re.S).group(1).replace('"', "").replace("\n", "").replace(" ", "").split(",")) - {""}
+    from pathlib import Path
+
+    listed: set[str] = set()
+    for path in sorted(Path("alembic/versions").glob("*.py")):
+        src = path.read_text(encoding="utf-8")
+        match = re.search(r"TABLES = \[(.*?)\]", src, re.S)
+        if match is None:
+            continue
+        listed |= set(match.group(1).replace('"', "").replace("\n", "").replace(" ", "").split(",")) - {""}
+        assert "ENABLE ROW LEVEL SECURITY" in src and "CREATE POLICY" not in src.upper(), path.name
     assert listed == set(ALL_TABLES)
-    assert "ENABLE ROW LEVEL SECURITY" in src and "CREATE POLICY" not in src.upper()
 
 
 async def test_local_storage_signed_urls_end_to_end(app, make_client, tmp_path):
@@ -147,3 +154,10 @@ async def test_static_assets_served_locally_only(client):
 
 async def test_unused_imports_guard():
     assert asyncio and httpx and pytest and csrf_of
+
+
+async def test_browsers_asking_for_favicon_get_the_icon(client):
+    r = await client.get("/favicon.ico")
+    assert r.status_code == 301 and r.headers["location"] == "/static/img/favicon.svg"
+    icon = await client.get("/static/img/favicon.svg")
+    assert icon.status_code == 200 and icon.text.startswith("<svg")
