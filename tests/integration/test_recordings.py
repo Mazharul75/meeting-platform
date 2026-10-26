@@ -246,16 +246,26 @@ async def _recording_with_two_parts(login_as, make_user, make_meeting, session, 
     return rid, hc, await login_as(inv), await login_as(other), await login_as(admin)
 
 
+def _fake_local_model(monkeypatch, fn):
+    """Replaces only the built-in Whisper call; the real job, threading and saving still run.
+    `fn` returns the part's text, which becomes one timed line starting at 0 s."""
+    from app.services import transcription
+
+    def wrapped(data, suffix):
+        text = fn(data, suffix)
+        return transcription.PartText(text=text, segments=[{"start": 0.0, "text": text}])
+
+    monkeypatch.setattr(transcription, "_transcribe_local", wrapped)
+
+
 async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_meeting, session, storage, monkeypatch):
     calls = []
 
-    def fake_transcribe(data, suffix):
+    def fake_model(data, suffix):
         calls.append((data, suffix))
         return "hello from the fake model"
 
-    from app.routers import recordings as recordings_router
-
-    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", fake_transcribe)
+    _fake_local_model(monkeypatch, fake_model)
     rid, hc, ic, oc, ac = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
 
     for c, code in ((ic, 403), (oc, 404)):
@@ -264,8 +274,19 @@ async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_
     r = await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
     assert r.status_code == 202 and r.json() == {"status": "processing"}  # runs in the background
     done = await _wait_for_transcript(hc, rid)
-    assert done == {"status": "ready", "text": "hello from the fake model hello from the fake model"}
-    assert len(calls) == 2  # one call per verified part, in order
+    assert done == {
+        "status": "ready",
+        "text": "hello from the fake model hello from the fake model",
+        # each part's lines on the whole recording's timeline: part 2 starts after part 1's 3 s
+        "segments": [
+            {"part": 1, "start": 0.0, "at": 0.0, "text": "hello from the fake model"},
+            {"part": 2, "start": 0.0, "at": 3.0, "text": "hello from the fake model"},
+        ],
+        "error": None,
+        "parts_done": 2,
+        "parts_total": 2,
+    }
+    assert [d for d, _ in calls] == [b"a" * 100, b"b" * 100]  # one call per verified part, in order
 
     for c, code in ((hc, 200), (ac, 200), (ic, 403), (oc, 404)):
         assert (await c.get(f"/recordings/{rid}/transcript")).status_code == code
@@ -283,44 +304,139 @@ async def test_transcript_runs_off_the_event_loop(login_as, make_user, make_meet
 
     seen = []
 
-    def fake_transcribe(data, suffix):
+    def fake_model(data, suffix):
         seen.append(threading.current_thread() is threading.main_thread())
         return "x"
 
-    from app.routers import recordings as recordings_router
-
-    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", fake_transcribe)
+    _fake_local_model(monkeypatch, fake_model)
     rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
     await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
     await _wait_for_transcript(hc, rid)
     assert seen == [False, False]
 
 
-async def test_transcript_failure_is_reported_and_can_be_retried(
+async def test_pressing_generate_again_while_running_starts_no_second_job(
     login_as, make_user, make_meeting, session, storage, monkeypatch
 ):
-    from app.routers import recordings as recordings_router
+    import asyncio
+    import threading
 
-    def boom(data, suffix):
-        raise RuntimeError("model blew up")
+    calls = []
+    release = threading.Event()
 
-    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", boom)
+    def slow_model(data, suffix):
+        calls.append(data)
+        release.wait(5)  # hold the first part until the second press has been answered
+        return "x"
+
+    _fake_local_model(monkeypatch, slow_model)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    assert (await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))).status_code == 202
+    for _ in range(100):
+        if calls:
+            break
+        await asyncio.sleep(0.02)
+    second = await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    assert second.status_code == 202 and second.json() == {"status": "processing"}
+    release.set()
+    assert (await _wait_for_transcript(hc, rid))["status"] == "ready"
+    assert len(calls) == 2  # each part once, not twice
+
+
+async def test_failed_transcript_reports_why_and_resumes_without_redoing_parts(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    calls = []
+
+    def part_two_fails(data, suffix):
+        calls.append(data)
+        if data.startswith(b"b"):
+            raise RuntimeError("model blew up")
+        return "first part"
+
+    _fake_local_model(monkeypatch, part_two_fails)
     rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
     await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
-    assert (await _wait_for_transcript(hc, rid))["status"] == "failed"
+    failed = await _wait_for_transcript(hc, rid)
+    assert failed["status"] == "failed" and failed["text"] is None
+    assert failed["error"] == "The transcript could not be made. Please try again."
+    assert (failed["parts_done"], failed["parts_total"]) == (1, 2)  # part 1 was kept
 
-    monkeypatch.setattr(recordings_router.transcription, "transcribe_audio_bytes", lambda d, s: "second try")
+    calls.clear()
+    _fake_local_model(monkeypatch, lambda d, s: calls.append(d) or "second part")
     await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
-    assert (await _wait_for_transcript(hc, rid)) == {"status": "ready", "text": "second try second try"}
+    done = await _wait_for_transcript(hc, rid)
+    assert done["text"] == "first part second part" and done["error"] is None
+    assert calls == [b"b" * 100]  # only the unfinished part was transcribed again
 
 
-async def test_lost_transcript_job_is_reported_as_failed(login_as, make_user, make_meeting, session, storage):
-    # "processing" in the database but no job running here = the server restarted mid-way.
+async def test_generating_again_after_success_starts_afresh(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    _fake_local_model(monkeypatch, lambda d, s: "old")
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    await _wait_for_transcript(hc, rid)
+    _fake_local_model(monkeypatch, lambda d, s: "new")
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    assert (await _wait_for_transcript(hc, rid))["text"] == "new new"
+
+
+async def test_lost_built_in_job_is_reported_as_failed(login_as, make_user, make_meeting, session, storage):
+    # "processing" in the database but no job running here = the server restarted mid-way. With
+    # the built-in model that may have been an out-of-memory crash, so it is not restarted.
     rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
     rec = (await session.execute(select(Recording))).scalar_one()
     rec.transcript_status = "processing"
     await session.commit()
-    assert (await hc.get(f"/recordings/{rid}/transcript")).json()["status"] == "failed"
+    got = (await hc.get(f"/recordings/{rid}/transcript")).json()
+    assert got["status"] == "failed" and got["error"]
+
+
+def _use_worker(monkeypatch, url="https://w.trycloudflare.com"):
+    """Pretends a worker token is configured and the worker is at `url` ("" = no address)."""
+    from app.services import worker_registry
+
+    monkeypatch.setattr(worker_registry, "worker_configured", lambda: True)
+
+    async def current_url(db):
+        return url
+
+    monkeypatch.setattr(worker_registry, "current_url", current_url)
+
+
+async def test_lost_worker_job_resumes_by_itself(login_as, make_user, make_meeting, session, storage, monkeypatch):
+    from app.services import transcription
+
+    _use_worker(monkeypatch)
+    sent = []
+
+    async def healthy(url):
+        return None
+
+    async def fake_part(data, suffix, worker_url="", key=""):
+        sent.append((worker_url, key))
+        return transcription.PartText("resumed")
+
+    monkeypatch.setattr(transcription, "check_worker", healthy)
+    monkeypatch.setattr(transcription, "transcribe_part", fake_part)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    rec = (await session.execute(select(Recording))).scalar_one()
+    rec.transcript_status = "processing"  # as left behind by a restart mid-way
+    await session.commit()
+    assert (await hc.get(f"/recordings/{rid}/transcript")).json()["status"] == "processing"
+    assert (await _wait_for_transcript(hc, rid))["text"] == "resumed resumed"
+    assert {u for u, _ in sent} == {"https://w.trycloudflare.com"} and len({k for _, k in sent}) == 2
+
+
+async def test_worker_offline_fails_fast_with_a_clear_message(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    _use_worker(monkeypatch, url="")  # token configured, but the office PC never reported in
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    got = await _wait_for_transcript(hc, rid)
+    assert got["status"] == "failed" and "offline" in got["error"]
 
 
 async def test_transcript_refused_until_a_recording_exists(login_as, make_user, make_meeting, session):
@@ -330,3 +446,132 @@ async def test_transcript_refused_until_a_recording_exists(login_as, make_user, 
     rid = (await start(c, m)).json()["recording_id"]
     r = await c.post(f"/recordings/{rid}/transcript", headers=H(c))
     assert r.status_code == 409 and r.json() == {"error": "no_recording"}
+
+
+async def test_insights_follow_transcript_access_and_need_a_transcript(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    text = "Today we will discuss the budget. We decided to approve the budget. Sara will send the report by Friday."
+    _fake_local_model(monkeypatch, lambda d, s: text)
+    rid, hc, ic, oc, ac = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    assert (await hc.get(f"/recordings/{rid}/insights")).status_code == 409  # no transcript yet
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    await _wait_for_transcript(hc, rid)
+    got = await hc.get(f"/recordings/{rid}/insights")
+    assert got.status_code == 200
+    body = got.json()
+    assert set(body) == {"agenda", "key_points", "decisions", "action_items"}
+    assert body["decisions"] and body["action_items"][0]["owner"] == "Sara"
+    for c, code in ((ac, 200), (ic, 403), (oc, 404)):
+        assert (await c.get(f"/recordings/{rid}/insights")).status_code == code
+
+
+async def test_finished_recording_takes_back_missing_parts_but_no_new_ones(login_as, make_user, make_meeting, session, storage):
+    host = await make_user("h@x.com")
+    m = await make_meeting(host)
+    hc = await login_as(host)
+    rid = (await start(hc, m)).json()["recording_id"]
+    await put_and_complete(hc, session, storage, rid, 1, b"a" * 100, 3000)
+    assert (await hc.post(f"/api/recordings/{rid}/finish", headers=H(hc), json={"parts_expected": 2})).json()["status"] == "partial"
+    # Crash recovery: the missing part 2 can still arrive, and finishing again makes it complete.
+    await put_and_complete(hc, session, storage, rid, 2, b"b" * 100, 3000)
+    assert (await hc.post(f"/api/recordings/{rid}/finish", headers=H(hc), json={"parts_expected": 2})).json()["status"] == "ready"
+    # But nothing beyond the declared parts may be added to a finished recording.
+    r = await hc.post(f"/api/recordings/{rid}/parts/3/upload-url", headers=H(hc))
+    assert r.status_code == 409 and r.json() == {"error": "recording_finished"}
+
+
+async def test_recording_refused_when_storage_is_nearly_full(login_as, make_user, make_meeting, session, monkeypatch):
+    from app.services import meetings as meeting_svc
+
+    async def nearly_full(db):
+        return 10**12
+
+    monkeypatch.setattr(meeting_svc, "storage_used_bytes", nearly_full)
+    host = await make_user("h@x.com")
+    m = await make_meeting(host)
+    r = await start(await login_as(host), m)
+    assert r.status_code == 507 and r.json() == {"error": "storage_full"}
+
+
+async def test_transcript_search_finds_words_only_for_hosts_and_admins(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    text = "আজকের মিটিং এ আমরা এবিসি কোম্পানির পেমেন্ট নিয়ে কথা বললাম। Discount is 50% for ABC_corp."
+    _fake_local_model(monkeypatch, lambda d, s: text)
+    rid, hc, ic, oc, ac = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    await _wait_for_transcript(hc, rid)
+
+    found = (await hc.get("/recordings/transcript-search", params={"q": "পেমেন্ট"})).json()["results"]
+    assert len(found) == 1 and found[0]["id"] == rid and found[0]["title"] == "Weekly sync"
+    assert found[0]["match"] == "পেমেন্ট" and found[0]["before"].endswith("কোম্পানির ")
+    assert (await ac.get("/recordings/transcript-search", params={"q": "পেমেন্ট"})).json()["results"]
+    for c in (ic, oc):  # invited staff may play the recording but not read its transcript
+        assert (await c.get("/recordings/transcript-search", params={"q": "পেমেন্ট"})).json() == {"results": []}
+
+    async def search(q):
+        return (await hc.get("/recordings/transcript-search", params={"q": q})).json()["results"]
+
+    assert await search("50%") and not await search("5%x")  # % is a character, not a wildcard
+    assert await search("abc_corp") and not await search("abc_xorp")
+    assert await search("a") == []  # too short to be useful
+    assert await search("discount") == await search("DISCOUNT")  # case does not matter
+
+
+def test_snippet_marks_the_match_with_context():
+    from app.routers.recordings import transcript_snippet
+
+    snippet = transcript_snippet("x" * 200 + " budget " + "y" * 200, "BUDGET")
+    assert snippet["match"] == "budget"
+    assert snippet["before"].startswith("…") and snippet["after"].endswith("…")
+    assert transcript_snippet("nothing here", "budget") is None
+
+
+async def test_admin_cleanup_deletes_only_finished_recordings_past_retention(
+    login_as, make_user, make_meeting, session, storage
+):
+    from datetime import timedelta
+
+    from app.clock import utcnow
+
+    host, admin = await make_user("h@x.com"), await make_user("a@x.com", "admin")
+    m = await make_meeting(host)
+    hc = await login_as(host)
+    old_rid = (await start(hc, m)).json()["recording_id"]
+    await put_and_complete(hc, session, storage, old_rid, 1, b"a" * 100, 3000)
+    await hc.post(f"/api/recordings/{old_rid}/finish", headers=H(hc), json={"parts_expected": 1})
+    new_rid = (await start(hc, m)).json()["recording_id"]
+    await put_and_complete(hc, session, storage, new_rid, 1, b"b" * 100, 3000)
+    await hc.post(f"/api/recordings/{new_rid}/finish", headers=H(hc), json={"parts_expected": 1})
+    saving_rid = (await start(hc, m)).json()["recording_id"]  # still being recorded
+    for rec in (await session.execute(select(Recording))).scalars():
+        if str(rec.id) in (old_rid, saving_rid):
+            rec.created_at = utcnow() - timedelta(days=200)
+    await session.commit()
+    old_path = (await session.execute(
+        select(RecordingPart.storage_path).join(Recording).where(Recording.id == uuid_of(old_rid))
+    )).scalar_one()
+
+    assert (await hc.post("/admin/recordings/cleanup", headers=H(hc))).status_code == 403  # admins only
+    ac = await login_as(admin)
+    dashboard = (await ac.get("/")).text
+    assert "Delete old recordings" in dashboard and "1 recording older than 90 days" in dashboard
+    assert "Delete old recordings" not in (await hc.get("/")).text
+
+    r = await ac.post("/admin/recordings/cleanup", headers=H(ac))
+    assert r.status_code == 303 and r.headers["location"] == "/?cleaned=1"
+    for rec in (await session.execute(select(Recording))).scalars():
+        await session.refresh(rec)
+    statuses = {str(rec.id): rec.status for rec in (await session.execute(select(Recording))).scalars()}
+    assert statuses[old_rid] == "deleted" and statuses[new_rid] == "ready" and statuses[saving_rid] == "recording"
+    assert await storage.stat(old_path) is None
+    actions = [a for (a,) in (await session.execute(select(AuditLog.action))).all()]
+    assert "recording.retention_cleanup" in actions
+    assert "1 old recording deleted." in (await ac.get("/?cleaned=1")).text
+
+
+def uuid_of(text):
+    import uuid
+
+    return uuid.UUID(text)
