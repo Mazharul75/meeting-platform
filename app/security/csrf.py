@@ -12,8 +12,10 @@ from app.config import get_settings
 CSRF_HEADER = "x-csrf-token"
 CSRF_FIELD = "csrf_token"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-# Signed-URL endpoints authenticate by signature, not by cookie.
+# Signed-URL endpoints authenticate by signature, and the transcription worker by its bearer
+# token - neither uses the session cookie, so there is nothing for CSRF to protect.
 EXEMPT_PREFIXES = ("/_local_storage/",)
+EXEMPT_PATHS = frozenset({"/api/transcription-worker/register"})  # exact paths only
 
 
 def make_token(secret_material: str) -> str:
@@ -40,7 +42,8 @@ def is_valid(request: Request, supplied: str | None) -> bool:
 
 async def enforce(request: Request) -> None:
     """Raise 403 unless the request carries a valid token (header or form field)."""
-    if request.method in SAFE_METHODS or request.url.path.startswith(EXEMPT_PREFIXES):
+    path = request.url.path
+    if request.method in SAFE_METHODS or path.startswith(EXEMPT_PREFIXES) or path in EXEMPT_PATHS:
         return
     supplied = request.headers.get(CSRF_HEADER)
     if not supplied:
