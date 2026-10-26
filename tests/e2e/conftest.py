@@ -40,6 +40,66 @@ asyncio.run(main())
 """
 
 
+SERVER_STATE: dict = {}
+
+SEED_RECORDING = r"""
+import asyncio, sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from sqlalchemy import select
+from app.db import get_engine, get_sessionmaker
+from app.models import Meeting, MeetingMember, Recording, RecordingPart, User
+from app.services.storage import part_path
+
+async def main():
+    title, transcript = sys.argv[1], Path(sys.argv[2]).read_text(encoding="utf-8")
+    async with get_sessionmaker()() as s:
+        users = {u.email: u for u in (await s.execute(select(User))).scalars()}
+        host, staff = users["host@e2e.test"], users["staff@e2e.test"]
+        start = datetime.now(UTC) - timedelta(hours=2)
+        m = Meeting(title=title, description="", mode="online", scheduled_start=start,
+                    scheduled_end=start + timedelta(hours=1), timezone="Asia/Dhaka", host_id=host.id, status="ended")
+        m.members.append(MeetingMember(user_id=host.id, role="host"))
+        m.members.append(MeetingMember(user_id=staff.id, role="member"))
+        s.add(m)
+        await s.flush()
+        r = Recording(meeting_id=m.id, status="ready", mime_type="video/webm", part_seconds=240, parts_expected=1,
+                      total_bytes=1000, total_duration_ms=60000, created_by=host.id, consent_at=start,
+                      finished_at=start + timedelta(minutes=55),
+                      transcript_status="ready" if transcript else "none", transcript_text=transcript or None)
+        s.add(r)
+        await s.flush()
+        path = part_path(m.id, r.id, 1, r.mime_type)
+        s.add(RecordingPart(recording_id=r.id, part_number=1, storage_path=path, size_bytes=1000, duration_ms=60000,
+                            status="verified", uploaded_at=start, transcript_text=transcript or None,
+                            transcript_segments=[{"start": i * 5.0, "text": t.strip() + "।"}
+                                                 for i, t in enumerate(transcript.split("।")) if t.strip()] or None))
+        target = Path(".dev_storage") / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x" * 1000)
+        await s.commit()
+        print(r.id)
+    await get_engine().dispose()
+asyncio.run(main())
+"""
+
+
+@pytest.fixture
+def seed_recording(server):
+    """seed_recording(title, transcript="") -> recording id: a finished recording hosted by HOST
+    with STAFF invited. An empty transcript means none has been made yet."""
+    return _seed_recording
+
+
+def _seed_recording(title: str, transcript: str = "") -> str:
+    work = SERVER_STATE["work"]
+    text_file = work / f"{title[:20].replace(' ', '_')}.txt"
+    text_file.write_text(transcript, encoding="utf-8")
+    out = subprocess.run([sys.executable, "-c", SEED_RECORDING, title, str(text_file)], cwd=work,
+                         env=SERVER_STATE["env"], check=True, capture_output=True, text=True)
+    return out.stdout.strip().splitlines()[-1]
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -64,7 +124,11 @@ def server(tmp_path_factory):
         "LOGIN_RATE_PER_MINUTE": "1000",
         "TIMESLICE_MS": "1000",
         "PYTHONPATH": str(ROOT),
+        # A worker token but no worker: transcripts show the "computer is offline" path for real.
+        "TRANSCRIPTION_WORKER_TOKEN": "e2e-worker-token-" + "w" * 40,
+        "TRANSCRIPTION_WORKER_URL": "",
     }
+    SERVER_STATE.update(env=env, work=work)
     py = sys.executable
     # alembic.ini lives in the project root
     subprocess.run([py, "-m", "alembic", "-c", str(ROOT / "alembic.ini"), "upgrade", "head"], cwd=ROOT, env=env,
