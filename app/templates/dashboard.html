@@ -45,6 +45,14 @@
       <div class="small text-secondary">of {{ quota | filesize }} free plan</div>
       {% if percent >= 90 %}<div class="alert alert-danger mt-2 mb-0 py-2">Storage is almost full. Delete old test recordings.</div>
       {% elif percent >= 70 %}<div class="alert alert-warning mt-2 mb-0 py-2">Storage is over 70% full.</div>{% endif %}
+      {% if cleaned is not none %}<div class="alert alert-success mt-2 mb-0 py-2" role="status">{{ cleaned }} old recording{{ '' if cleaned == 1 else 's' }} deleted.</div>{% endif %}
+      {% if expired_count %}
+      <form method="post" action="/admin/recordings/cleanup" class="mt-3" data-confirm="Permanently delete {{ expired_count }} recording{{ '' if expired_count == 1 else 's' }} older than {{ retention_days }} days ({{ expired_bytes | filesize }})? This cannot be undone.">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <p class="small text-secondary mb-2">{{ expired_count }} recording{{ '' if expired_count == 1 else 's' }} older than {{ retention_days }} days use {{ expired_bytes | filesize }}.</p>
+        <button type="submit" class="btn btn-outline-danger btn-sm"><svg class="icon"><use href="#i-trash"/></svg>Delete old recordings</button>
+      </form>
+      {% endif %}
     </div></div>
     <div class="card ticks"><div class="card-body">
       <h2><svg class="icon"><use href="#i-video"/></svg>Recent recordings</h2>
