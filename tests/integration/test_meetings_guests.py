@@ -194,3 +194,12 @@ async def test_meetings_library_visibility(login_as, make_user, make_meeting):
     # the same data, server-rendered, is what the htmx auto-refresh swaps in
     partial = await hc.get("/meetings", headers={"HX-Request": "true"})
     assert "<html" not in partial.text and "Visible to host and invited" in partial.text
+
+
+async def test_old_links_to_an_ended_meeting_lead_to_its_page(login_as, make_user, make_meeting):
+    host = await make_user("h@x.com")
+    m = await make_meeting(host, status="ended")
+    c = await login_as(host)
+    for path in ("lobby", "room"):
+        r = await c.get(f"/meetings/{m.id}/{path}")
+        assert r.status_code == 303 and r.headers["location"] == f"/meetings/{m.id}", path
