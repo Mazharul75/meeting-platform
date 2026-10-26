@@ -23,9 +23,11 @@ def _clean(details: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def request_ip(request: Request | None) -> str | None:
-    if request is None or request.client is None:
+    if request is None:
         return None
-    return request.client.host
+    from app.security.ratelimit import client_ip
+
+    return client_ip(request)
 
 
 async def log(
