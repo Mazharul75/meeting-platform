@@ -35,6 +35,15 @@ class Settings(BaseSettings):
 
     sentry_dsn: str = ""
 
+    # Optional separate transcription worker (see transcriber_worker/). The token is required to
+    # use it; the URL is only a fallback, since the worker reports its current address itself.
+    # No worker address known = the small built-in Whisper model runs inside this process.
+    transcription_worker_url: str = ""
+    transcription_worker_token: str = ""
+    transcription_timeout_seconds: int = 3600  # per recording part (each part is about 4 minutes)
+    # Domains a worker may register (comma-separated). Audio and the token are sent there.
+    transcription_worker_hosts: str = "trycloudflare.com"
+
     # Recording engine settings handed to the browser.
     part_seconds: int = 240
     timeslice_ms: int = 5000
@@ -108,6 +117,8 @@ class Settings(BaseSettings):
             missing.append("DATABASE_URL")
         if self.resolved_storage_backend != "supabase":
             missing.append("SUPABASE_URL and SUPABASE_SERVICE_KEY")
+        if self.transcription_worker_token and len(self.transcription_worker_token) < _MIN_SECRET_LEN:
+            missing.append("TRANSCRIPTION_WORKER_TOKEN (min 32 chars)")
         if not self.app_base_url.startswith("https://"):
             missing.append("APP_BASE_URL (must start with https:// in prod)")
         if missing:
