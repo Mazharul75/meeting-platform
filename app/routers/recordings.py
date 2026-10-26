@@ -5,6 +5,7 @@ import asyncio
 import logging
 import re
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -15,14 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clock import utcnow
 from app.config import get_settings
 from app.db import get_db, get_sessionmaker
-from app.deps import current_user
+from app.deps import admin_user, current_user
 from app.models import Meeting, Recording, RecordingPart, User
 from app.security import permissions as perm
 from app.security import ratelimit
-from app.services import audit, transcription
+from app.services import audit, insights, transcription, worker_registry
 from app.services import meetings as meeting_svc
 from app.services.storage import EXT_BY_MIME, Storage, StorageError, get_storage, part_path
-from app.templating import templates
+from app.templating import fmt_dt, fmt_duration, templates
 
 router = APIRouter()
 log = logging.getLogger("app")
@@ -71,6 +72,9 @@ async def start_recording(
         return _json_error(400, "unsupported_format")
     if meeting.status not in ("scheduled", "live"):
         return _json_error(409, "meeting_closed")
+    if meeting_svc.storage_nearly_full(await meeting_svc.storage_used_bytes(db)):
+        # Refused before it starts: once the free storage is full, uploads fail mid-meeting.
+        return _json_error(507, "storage_full")
     if meeting.status == "scheduled":
         meeting_svc.transition(meeting, "live")
     settings = get_settings()
@@ -135,6 +139,10 @@ async def part_upload_url(
     ratelimit.enforce(f"upload_url:{user.id}", 240, 60)
     recording, meeting, _ = await perm.load_recording_for(db, user, recording_id, "record")
     _valid_part_number(n)
+    if recording.parts_expected is not None and n > recording.parts_expected:
+        # Finished recordings only take back parts that were missing (crash recovery), never
+        # new ones that would silently change what plays back.
+        return _json_error(409, "recording_finished")
     part = await _part(db, recording.id, n)
     if part is not None and part.status == "verified":
         return _json_error(409, "already_verified")
@@ -296,6 +304,62 @@ async def recordings_library(
     return templates.TemplateResponse(request, template, {"recordings": rows})
 
 
+SNIPPET_CHARS = 70  # of context shown on each side of a match
+
+
+def transcript_snippet(text: str, query: str) -> dict[str, str] | None:
+    """The first match with some words around it, split so the page can highlight the match
+    without ever inserting HTML."""
+    at = text.lower().find(query.lower())
+    if at < 0:
+        return None
+    start, end = max(0, at - SNIPPET_CHARS), min(len(text), at + len(query) + SNIPPET_CHARS)
+    return {
+        "before": ("…" if start > 0 else "") + text[start:at],
+        "match": text[at : at + len(query)],
+        "after": text[at + len(query) : end] + ("…" if end < len(text) else ""),
+    }
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@router.get("/recordings/transcript-search", response_model=None)
+async def transcript_search(
+    q: str = "", user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> Response:
+    """Finds words inside transcripts. Transcripts are for hosts and admins only, so only
+    recordings of meetings this user hosts (or all of them, for an admin) are searched."""
+    ratelimit.enforce(f"transcript_search:{user.id}", 60, 60)
+    query = " ".join(q.split())[:100]
+    if len(query) < 2:
+        return JSONResponse({"results": []})
+    stmt = (
+        _visible_recordings_stmt(user)
+        .where(
+            Recording.transcript_status == "ready",
+            Recording.transcript_text.ilike(f"%{_like_escape(query)}%", escape="\\"),
+        )
+        .limit(20)
+    )
+    if user.role != "admin":
+        stmt = stmt.where(Meeting.host_id == user.id)
+    results = []
+    for rec in (await db.execute(stmt)).scalars().all():
+        snippet = transcript_snippet(rec.transcript_text or "", query)
+        if snippet is not None:
+            results.append(
+                {
+                    "id": str(rec.id),
+                    "title": rec.meeting.title,
+                    "date": fmt_dt(rec.created_at, user.timezone, with_zone=False),
+                    **snippet,
+                }
+            )
+    return JSONResponse({"results": results})
+
+
 # ------------------------------------------------------------------------------- playback
 
 
@@ -349,6 +413,17 @@ async def recording_view(
             "can_transcript": perm.is_allowed(role, "transcribe"),
             "transcript_config": {
                 "url": f"/recordings/{recording.id}/transcript",
+                "insightsUrl": f"/recordings/{recording.id}/insights",
+                "title": meeting.title,
+                # Used for readable download file names and the header inside downloaded files.
+                "date": meeting_svc.to_local(recording.created_at, user.timezone).strftime("%Y-%m-%d"),
+                "meta": " · ".join(
+                    (
+                        fmt_dt(recording.created_at, user.timezone),
+                        meeting.host.display_name,
+                        fmt_duration(recording.total_duration_ms),
+                    )
+                ),
                 "recordingId": str(recording.id),
                 "status": recording.transcript_status,
             },
@@ -416,39 +491,134 @@ async def part_download(
 # ----------------------------------------------------------------------------- transcript
 
 
-_transcribing: set[uuid.UUID] = set()  # recordings being transcribed by this process right now
+# recording id -> the job that owns it. A job only ever removes its own entry, so a job that
+# ends late can never make a newer one look finished.
+_transcribing: dict[uuid.UUID, object] = {}
 _background_tasks: set[asyncio.Task[None]] = set()  # strong refs so a running job is never garbage-collected
+# One transcription at a time in this process: at most one recording part (up to
+# max_part_bytes) is held in memory, which keeps the 512 MB Render instance safe, and the
+# office PC's worker runs one job at a time anyway. Later jobs wait their turn.
+_job_slot = asyncio.Semaphore(1)
+
+
+def _claim(recording_id: uuid.UUID) -> object:
+    """Marks the recording as being transcribed. Call it with no `await` between checking
+    `_transcribing` and here, so two simultaneous requests can never start two jobs."""
+    owner = object()
+    _transcribing[recording_id] = owner
+    return owner
+
+
+def _launch(recording: Recording, actor_id: uuid.UUID, storage: Storage, owner: object) -> None:
+    task = asyncio.create_task(
+        _run_transcript(recording.id, actor_id, storage, EXT_BY_MIME[recording.mime_type], owner)
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _pending_parts(recording_id: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
+    async with get_sessionmaker()() as db:
+        rows = await db.execute(
+            select(RecordingPart.id, RecordingPart.storage_path)
+            .where(
+                RecordingPart.recording_id == recording_id,
+                RecordingPart.status == "verified",
+                RecordingPart.transcript_text.is_(None),
+            )
+            .order_by(RecordingPart.part_number)
+        )
+        return [(part_id, path) for part_id, path in rows.all()]
+
+
+async def _worker_url_or_offline() -> str:
+    async with get_sessionmaker()() as db:
+        url = await worker_registry.current_url(db)
+    if not url and worker_registry.worker_configured():
+        raise transcription.WorkerOffline("no fresh worker address registered")
+    return url
 
 
 async def _run_transcript(
-    recording_id: uuid.UUID, actor_id: uuid.UUID, storage: Storage, paths: list[str], ext: str
+    recording_id: uuid.UUID, actor_id: uuid.UUID, storage: Storage, ext: str, owner: object
 ) -> None:
-    """Runs in the background. The CPU-heavy Whisper call goes to a worker thread so the
-    server keeps answering requests (including Render's health check, which restarts the
-    whole service if it goes quiet for about a minute)."""
-    text: str | None = None
+    """Runs in the background, one part at a time. Each finished part's text is saved straight
+    away, so if the job is cut short (Render sleeping or redeploying, the worker restarting)
+    a retry continues from the first unfinished part. Built-in Whisper runs in a worker thread
+    so the server keeps answering requests (Render restarts the service if its health check
+    goes quiet for about a minute)."""
+    error: str | None = None
     try:
         try:
-            pieces: list[str] = []
-            for path in paths:
-                data = await storage.get_bytes(path)
-                pieces.append(await asyncio.to_thread(transcription.transcribe_audio_bytes, data, f".{ext}"))
-            text = " ".join(p for p in pieces if p).strip() or "(no speech detected)"
+            async with _job_slot:
+                url = await _worker_url_or_offline()
+                if url:
+                    await transcription.check_worker(url)
+                for part_id, path in await _pending_parts(recording_id):
+                    url = await _worker_url_or_offline()  # the tunnel address may change mid-way
+                    data = await storage.get_bytes(path)
+                    result = await transcription.transcribe_part(data, f".{ext}", url, key=str(part_id))
+                    del data
+                    async with get_sessionmaker()() as db:
+                        part = await db.get(RecordingPart, part_id)
+                        if part is not None:
+                            part.transcript_text = result.text
+                            part.transcript_segments = result.segments
+                            await db.commit()
+        except transcription.TranscriptionError as exc:
+            log.warning("transcript failed: %s", exc, extra={"recording_id": str(recording_id)})
+            error = exc.user_message
         except Exception:
             log.exception("transcript failed", extra={"recording_id": str(recording_id)})
+            error = transcription.FAILED_MESSAGE
         async with get_sessionmaker()() as db:
             recording = (await db.execute(select(Recording).where(Recording.id == recording_id))).scalar_one_or_none()
             if recording is not None:
-                recording.transcript_status = "ready" if text is not None else "failed"
-                if text is not None:
-                    recording.transcript_text = text
+                if error is None:
+                    texts = await db.execute(
+                        select(RecordingPart.transcript_text)
+                        .where(RecordingPart.recording_id == recording_id, RecordingPart.status == "verified")
+                        .order_by(RecordingPart.part_number)
+                    )
+                    joined = " ".join(t for (t,) in texts.all() if t).strip()
+                    recording.transcript_text = joined or "(no speech detected)"
+                    recording.transcript_status = "ready"
+                    recording.transcript_error = None
                     await audit.log(
                         db, "recording.transcript", actor=actor_id, target_type="recording", target_id=recording.id
                     )
+                else:
+                    recording.transcript_status = "failed"
+                    recording.transcript_error = error
                 await db.commit()
     finally:
         # Only now: until the result is saved, a poll must still see this job as running.
-        _transcribing.discard(recording_id)
+        if _transcribing.get(recording_id) is owner:
+            del _transcribing[recording_id]
+
+
+def timeline(parts: list[RecordingPart]) -> list[dict[str, Any]]:
+    """Every timed line of the transcript, placed on the whole recording's timeline: `part` and
+    `start` say where the player has to go, `at` is the time shown (seconds from the start of
+    the recording - parts play back to back)."""
+    lines: list[dict[str, Any]] = []
+    offset = 0.0
+    for part in sorted((p for p in parts if p.status == "verified"), key=lambda p: p.part_number):
+        for seg in part.transcript_segments or []:
+            lines.append({"part": part.part_number, "start": seg["start"], "at": round(offset + seg["start"], 2),
+                          "text": seg["text"]})
+        offset += (part.duration_ms or 0) / 1000
+    return lines
+
+
+async def _parts_progress(db: AsyncSession, recording_id: uuid.UUID) -> tuple[int, int]:
+    rows = await db.execute(
+        select(RecordingPart.transcript_text).where(
+            RecordingPart.recording_id == recording_id, RecordingPart.status == "verified"
+        )
+    )
+    texts = [t for (t,) in rows.all()]
+    return sum(1 for t in texts if t is not None), len(texts)
 
 
 @router.post("/recordings/{recording_id}/transcript", response_model=None)
@@ -458,23 +628,28 @@ async def generate_transcript(
     db: AsyncSession = Depends(get_db),
     storage: Storage = Depends(get_storage),
 ) -> Response:
-    """Host/admin only. Starts free, open-source transcription (no third-party API) of the
-    verified parts, in order, in the background. The page polls GET for the result."""
+    """Host/admin only. Starts free, open-source transcription of the verified parts, in order,
+    in the background; a failed or interrupted run resumes where it stopped, while pressing it
+    again on a finished transcript starts afresh. The page polls GET for progress."""
     ratelimit.enforce(f"transcribe:{user.id}", 6, 3600)
     recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
     if recording.status not in ("ready", "partial"):
         return _json_error(409, "no_recording")
     if recording.id in _transcribing:
         return JSONResponse({"status": "processing"}, status_code=202)
-    paths = [p.storage_path for p in sorted(recording.parts, key=lambda p: p.part_number) if p.status == "verified"]
-    recording.transcript_status = "processing"
-    await db.commit()
-    _transcribing.add(recording.id)
-    task = asyncio.create_task(
-        _run_transcript(recording.id, user.id, storage, paths, EXT_BY_MIME[recording.mime_type])
-    )
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    owner = _claim(recording.id)
+    try:
+        if recording.transcript_status == "ready":
+            for part in recording.parts:
+                part.transcript_text = None  # pressed again on a finished transcript: start afresh
+                part.transcript_segments = None
+        recording.transcript_status = "processing"
+        recording.transcript_error = None
+        await db.commit()
+    except BaseException:
+        _transcribing.pop(recording.id, None)
+        raise
+    _launch(recording, user.id, storage, owner)  # only now, so the job sees the committed state
     return JSONResponse({"status": "processing"}, status_code=202)
 
 
@@ -483,17 +658,83 @@ async def get_transcript(
     recording_id: uuid.UUID,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
+    storage: Storage = Depends(get_storage),
 ) -> Response:
-    # Look at the running-jobs set BEFORE reading the row: a job removes itself only after saving
+    # Look at the running jobs BEFORE reading the row: a job removes itself only after saving
     # its result, so "not running" here guarantees the read below already sees that result.
     running = recording_id in _transcribing
     recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
     status = recording.transcript_status
     if status == "processing" and not running:
-        # The job was lost (the server restarted mid-way) - let the user start it again.
-        recording.transcript_status = status = "failed"
-        await db.commit()
-    return JSONResponse({"status": status, "text": recording.transcript_text})
+        if worker_registry.worker_configured():
+            # The job was cut short (Render slept or redeployed): carry on from the saved parts.
+            _launch(recording, user.id, storage, _claim(recording.id))
+        else:
+            # Built-in model: a lost job may mean it ran out of memory - do not loop on it.
+            recording.transcript_status = status = "failed"
+            recording.transcript_error = transcription.FAILED_MESSAGE
+            await db.commit()
+    done, total = await _parts_progress(db, recording_id)
+    return JSONResponse(
+        {
+            "status": status,
+            "text": recording.transcript_text if status == "ready" else None,
+            "segments": timeline(recording.parts) if status == "ready" else [],
+            "error": recording.transcript_error if status == "failed" else None,
+            "parts_done": done,
+            "parts_total": total,
+        }
+    )
+
+
+@router.get("/recordings/{recording_id}/insights", response_model=None)
+async def get_insights(
+    recording_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Agenda, key points, decisions and action items picked out of the finished transcript.
+    Same access as the transcript itself (host/admin)."""
+    recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
+    if recording.transcript_status != "ready" or not recording.transcript_text:
+        return _json_error(409, "no_transcript")
+    return JSONResponse(insights.extract_insights(recording.transcript_text).as_dict())
+
+
+async def _delete_recording_files(storage: Storage, recording: Recording) -> list[str]:
+    """Removes the recording's files from storage and marks it deleted (the row stays for the
+    audit trail). Returns the removed paths."""
+    paths = [p.storage_path for p in recording.parts]
+    try:
+        await storage.delete(paths)
+    except (StorageError, OSError) as exc:
+        raise HTTPException(status_code=503, detail="Storage is not available right now.") from exc
+    recording.parts.clear()
+    recording.status = "deleted"
+    recording.total_bytes = 0
+    return paths
+
+
+@router.post("/admin/recordings/cleanup", response_model=None)
+async def cleanup_old_recordings(
+    request: Request,
+    admin: User = Depends(admin_user),
+    db: AsyncSession = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+) -> Response:
+    """Admin only, after a confirmation: deletes recordings older than the retention period, to
+    keep the free storage from filling up. There is no free scheduler, so it is a button."""
+    expired = (await db.execute(meeting_svc.expired_recordings_stmt().limit(200))).scalars().all()
+    freed = 0
+    for recording in expired:
+        freed += recording.total_bytes or 0
+        await _delete_recording_files(storage, recording)
+    await audit.log(
+        db, "recording.retention_cleanup", actor=admin.id, request=request,
+        details={"recordings": len(expired), "bytes": freed, "days": get_settings().recording_retention_days},
+    )
+    await db.commit()
+    return RedirectResponse("/?cleaned=" + str(len(expired)), status_code=303)
 
 
 @router.delete("/recordings/{recording_id}", response_model=None)
@@ -505,14 +746,7 @@ async def recording_delete(
     storage: Storage = Depends(get_storage),
 ) -> Response:
     recording, _, _ = await perm.load_recording_for(db, user, recording_id, "delete_recording")
-    paths = [p.storage_path for p in recording.parts]
-    try:
-        await storage.delete(paths)
-    except (StorageError, OSError) as exc:
-        raise HTTPException(status_code=503, detail="Storage is not available right now.") from exc
-    recording.parts.clear()
-    recording.status = "deleted"
-    recording.total_bytes = 0
+    paths = await _delete_recording_files(storage, recording)
     await audit.log(
         db, "recording.delete", actor=user.id, target_type="recording", target_id=recording.id, request=request,
         details={"files": len(paths)},
