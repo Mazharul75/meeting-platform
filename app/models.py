@@ -155,6 +155,7 @@ class Recording(Base):
     # none | processing | ready | failed - a free, open-source transcript generated on request.
     transcript_status: Mapped[str] = mapped_column(String(12), default="none")
     transcript_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    transcript_error: Mapped[str | None] = mapped_column(String(200), nullable=True)  # shown to the user
 
     meeting: Mapped[Meeting] = relationship(lazy="joined")
     parts: Mapped[list[RecordingPart]] = relationship(
@@ -177,6 +178,9 @@ class RecordingPart(Base):
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(10), default="pending")  # pending|uploaded|verified|missing
     uploaded_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    transcript_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # saved as each part finishes
+    # [{"start": seconds into this part, "text": ...}]: the same text, timed for jumping to a line
+    transcript_segments: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
 
 
 class AuditLog(Base):
@@ -192,6 +196,17 @@ class AuditLog(Base):
     details: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
+class AppSetting(Base):
+    """Small key/value store for values the app learns at run time (not secrets), e.g. the
+    transcription worker's current tunnel address, which changes whenever the worker restarts."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+
+
 ALL_TABLES = [
     "users",
     "sessions",
@@ -201,4 +216,5 @@ ALL_TABLES = [
     "recordings",
     "recording_parts",
     "audit_log",
+    "app_settings",
 ]
