@@ -468,19 +468,16 @@ function bindControls(controller) {
     const on = controller.toggleMic();
     $("btn-mic").querySelector(".lbl").textContent = on ? "Mute" : "Unmute";
     $("mic-icon").setAttribute("href", on ? "#i-mic" : "#i-mic-off");
-    $("btn-mic").setAttribute("aria-pressed", String(!on));
     controller.updateChips(controller.room.localParticipant);
   });
   $("btn-cam").addEventListener("click", () => {
     const on = controller.toggleCamera();
     $("btn-cam").querySelector(".lbl").textContent = on ? "Camera off" : "Camera on";
     $("cam-icon").setAttribute("href", on ? "#i-cam" : "#i-cam-off");
-    $("btn-cam").setAttribute("aria-pressed", String(!on));
     controller.updateChips(controller.room.localParticipant);
   });
   $("btn-hand")?.addEventListener("click", () => {
     const up = controller.toggleHand();
-    $("btn-hand").setAttribute("aria-pressed", String(up));
     $("btn-hand").querySelector(".lbl").textContent = up ? "Lower hand" : "Raise hand";
   });
   $("btn-share")?.addEventListener("click", async () => {
@@ -489,7 +486,6 @@ function bindControls(controller) {
     try {
       const sharing = await controller.toggleScreenShare();
       btn.querySelector(".lbl").textContent = sharing ? "Stop sharing" : "Share screen";
-      btn.setAttribute("aria-pressed", String(sharing));
     } catch (_) {
       /* the browser's share picker was cancelled - nothing to do */
     } finally {
@@ -553,7 +549,7 @@ function bindControls(controller) {
           recBtn.querySelector(".lbl").textContent = "Stop recording";
           $("rec-badge").classList.remove("d-none");
         } catch (err) {
-          controller.setStatus("Could not start recording: " + err.message);
+          controller.setStatus(startErrorMessage(err));
         } finally {
           recBtn.disabled = false;
         }
@@ -571,6 +567,16 @@ function bindControls(controller) {
       }
     });
   }
+}
+
+const START_ERRORS = {
+  storage_full: "Recording storage is full. Ask an admin to delete old recordings, then try again.",
+  meeting_closed: "This meeting has ended, so it can no longer be recorded.",
+  consent_required: "Please confirm that everyone agrees to being recorded.",
+};
+
+export function startErrorMessage(err) {
+  return START_ERRORS[err && err.code] || "Could not start recording: " + (err && err.message);
 }
 
 async function init() {
