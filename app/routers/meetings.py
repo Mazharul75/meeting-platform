@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import utcnow
@@ -82,17 +82,27 @@ async def dashboard(
         .scalars()
         .all()
     )
-    used = (
-        await db.execute(
-            select(func.coalesce(func.sum(Recording.total_bytes), 0)).where(Recording.status != "deleted")
-        )
-    ).scalar_one()
+    used = await svc.storage_used_bytes(db)
     quota = get_settings().storage_quota_bytes
     percent = min(100, int(used * 100 / quota)) if quota else 0
+    expired_count, expired_bytes = (0, 0)
+    if user.role == "admin":
+        expired_count, expired_bytes = await svc.expired_recordings_summary(db)
+    cleaned = request.query_params.get("cleaned", "")
     return templates.TemplateResponse(
         request,
         "dashboard.html",
-        {"upcoming": upcoming, "recent": recent, "used": used, "quota": quota, "percent": percent},
+        {
+            "upcoming": upcoming,
+            "recent": recent,
+            "used": used,
+            "quota": quota,
+            "percent": percent,
+            "expired_count": expired_count,
+            "expired_bytes": expired_bytes,
+            "retention_days": get_settings().recording_retention_days,
+            "cleaned": int(cleaned) if cleaned.isdigit() else None,
+        },
     )
 
 
@@ -413,7 +423,9 @@ async def meeting_lobby(
 ) -> Response:
     meeting, role = await perm.require_meeting_access(db, user, meeting_id, "join_room")
     if meeting.status not in ("scheduled", "live"):
-        raise perm.not_found()
+        # An old link (calendar invite, chat) to a meeting that is over: show the meeting page,
+        # which says it has ended and lists its recordings, rather than "page not found".
+        return RedirectResponse(f"/meetings/{meeting.id}", status_code=303)
     return templates.TemplateResponse(
         request,
         "lobby.html",
@@ -464,7 +476,7 @@ async def meeting_room(
 ) -> Response:
     meeting, role = await perm.require_meeting_access(db, user, meeting_id, "join_room")
     if meeting.status not in ("scheduled", "live") or meeting.mode != "online":
-        raise perm.not_found()
+        return RedirectResponse(f"/meetings/{meeting.id}", status_code=303)
     if not get_settings().livekit_configured:
         return templates.TemplateResponse(
             request, "errors/error.html",
