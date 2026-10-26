@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clock import utcnow
 from app.config import get_settings
 from app.models import Session, User
+from app.security import ratelimit
 
 _TOUCH_INTERVAL = timedelta(seconds=60)
 
@@ -52,7 +53,7 @@ async def create_session(db: AsyncSession, user: User, request: Request) -> tupl
         created_at=now,
         last_seen_at=now,
         expires_at=now + timedelta(days=settings.session_absolute_days),
-        ip=request.client.host if request.client else None,
+        ip=ratelimit.client_ip(request),
         user_agent=(request.headers.get("user-agent") or "")[:300],
     )
     db.add(row)
