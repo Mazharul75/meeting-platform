@@ -28,3 +28,8 @@ services:
         value: recordings
       - key: SENTRY_DSN
         sync: false
+      # Optional: the Bangla transcription worker (transcriber_worker/). Empty = built-in tiny model.
+      - key: TRANSCRIPTION_WORKER_URL
+        sync: false
+      - key: TRANSCRIPTION_WORKER_TOKEN
+        sync: false
