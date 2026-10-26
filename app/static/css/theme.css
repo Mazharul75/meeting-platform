@@ -3,7 +3,7 @@
    mark on primary framed elements, matching the approved design. */
 :root {
   --ink: #17181c;
-  --ink-soft: #6b7280;
+  --ink-soft: #565c68;  /* 5.9:1 on the canvas - readable small text (WCAG AA) */
   --ink-faint: #9aa0ab;
   --line: #d7dbe0;
   --line-soft: #e5e7eb;
@@ -29,16 +29,17 @@
   --bs-border-color: var(--line);
   --bs-primary: var(--brand);
   --bs-primary-rgb: 91, 127, 166;
-  --bs-link-color: var(--brand);
+  --bs-link-color: var(--brand-dark);
   --bs-link-hover-color: var(--brand-dark);
   --bs-border-radius: var(--radius);
   --bs-border-radius-lg: var(--radius);
-  --bs-body-font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  /* Nirmala UI (Windows) / Noto Sans Bengali carry the Bangla glyphs that Segoe UI lacks. */
+  --bs-body-font-family: "Segoe UI", "Nirmala UI", "Noto Sans Bengali", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
   --bs-body-font-size: 0.95rem;
 }
 body { background: var(--canvas); color: var(--ink); -webkit-font-smoothing: antialiased; }
 h1, h2, h3, h4, h5 { color: var(--ink); font-weight: 800; letter-spacing: -0.01em; }
-a { text-decoration: none; color: var(--brand); }
+a { text-decoration: none; color: var(--brand-dark); }
 a:hover { text-decoration: underline; }
 .text-secondary { color: var(--ink-soft) !important; }
 
@@ -101,7 +102,7 @@ a:hover { text-decoration: underline; }
 .page-head h1 { font-size: 1.7rem; margin: 0; }
 .page-head h1 .icon, h1 .icon { width: 22px; height: 22px; color: var(--brand); }
 .page-head p { margin: 4px 0 0; color: var(--ink-soft); }
-.eyebrow { display: block; color: var(--brand); font-weight: 700; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 4px; }
+.eyebrow { display: block; color: var(--brand-dark); font-weight: 700; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 4px; }
 .section-label { color: var(--ink-faint); font-weight: 700; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.07em; margin-bottom: 12px; display: block; }
 
 /* ---------- cards ---------- */
@@ -131,7 +132,7 @@ a:hover { text-decoration: underline; }
 .btn-danger { --bs-btn-bg: var(--bad); --bs-btn-border-color: var(--bad); }
 .btn-lg { min-height: 3.25rem; padding: 0.7rem 1.4rem; }
 .btn-sm { padding: 0.35rem 0.75rem; font-weight: 600; }
-.btn-link-plain { background: none; border: 0; color: var(--brand); font-weight: 600; padding: 0; }
+.btn-link-plain { background: none; border: 0; color: var(--brand-dark); font-weight: 600; padding: 0; }
 .btn-link-plain:hover { text-decoration: underline; }
 
 /* segmented control, e.g. the Online / In-person mode switch */
@@ -147,18 +148,18 @@ a:hover { text-decoration: underline; }
 .form-label { font-weight: 600; font-size: 0.85rem; color: var(--ink-soft); margin-bottom: 6px; }
 .form-control, .form-select { border-color: var(--line); background: var(--line-soft); border-radius: var(--radius); padding: 0.6rem 0.85rem; }
 .form-control:focus, .form-select:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgb(91 127 166 / 18%); background: #fff; }
-.form-text { color: var(--ink-faint); }
+.form-text { color: var(--ink-soft); }
 .form-check-input:checked { background-color: var(--brand); border-color: var(--brand); }
 
 /* ---------- badges / status pills ---------- */
 .badge { font-weight: 700; border-radius: 999px; padding: 0.35em 0.8em; letter-spacing: 0.01em; font-size: 0.74rem; }
 .pill { display: inline-block; border-radius: 999px; padding: 0.3em 0.85em; font-weight: 700; font-size: 0.76rem; border: 1px solid transparent; }
 .pill-live { background: var(--brand-tint); color: var(--brand-dark); }
-.pill-scheduled { background: transparent; color: var(--brand); border-color: var(--brand-tint-2); }
-.pill-ready, .pill-active { background: transparent; color: var(--brand); }
-.pill-partial { background: transparent; color: var(--brand); border-color: var(--brand-tint-2); }
+.pill-scheduled { background: transparent; color: var(--brand-dark); border-color: var(--brand-tint-2); }
+.pill-ready, .pill-active { background: transparent; color: var(--brand-dark); }
+.pill-partial { background: transparent; color: var(--brand-dark); border-color: var(--brand-tint-2); }
 .pill-uploading, .pill-recording { color: var(--ink-soft); }
-.pill-failed, .pill-deactivated { background: transparent; color: var(--ink-faint); border-color: var(--line); }
+.pill-failed, .pill-deactivated { background: transparent; color: var(--ink-soft); border-color: var(--line); }
 .pill-admin { background: var(--brand-tint); color: var(--brand-dark); }
 .text-bg-primary { background: var(--brand-tint) !important; color: var(--brand-dark) !important; }
 .text-bg-secondary { background: var(--line-soft) !important; color: var(--ink-soft) !important; }
@@ -173,6 +174,9 @@ a:hover { text-decoration: underline; }
 .table th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--ink-faint); font-weight: 700; border-bottom-color: var(--line); }
 .table td { border-color: var(--line-soft); padding-top: 0.85rem; padding-bottom: 0.85rem; vertical-align: middle; }
 .list-group-item { border-color: var(--line-soft); background: transparent; }
+/* The part now playing: Bootstrap's active style is white text, unreadable on our light tint. */
+#part-list .list-group-item.active { background: var(--brand-tint); color: var(--ink); border-color: var(--brand); font-weight: 600; }
+#part-list .list-group-item.active::before { color: var(--ink); }
 .alert { border: 0; border-radius: var(--radius); }
 .alert-success { background: var(--ok-tint); color: var(--ok); }
 .alert-danger { background: var(--bad-tint); color: var(--bad); }
@@ -285,4 +289,16 @@ button, .btn, select, input[type="checkbox"] { touch-action: manipulation; }
 /* "End for everyone" is destructive and sits right before "Leave" (pushed to the far right by
    ms-auto) - extra space between them lowers the odds of clicking the wrong one. */
 .room-end-btn { margin-right: 18px; }
-.transcript-text { white-space: pre-wrap; max-height: 320px; overflow-y: auto; background: var(--canvas); border-radius: var(--radius); padding: 12px 14px; }
+.transcript-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; max-height: 320px; overflow-y: auto; background: var(--canvas); border-radius: var(--radius); padding: 12px 14px; }
+.insight-meta { font-size: 0.8125rem; color: var(--ink-soft); margin-top: 2px; }
+
+.transcript-text.expanded { max-height: none; }
+#insights-body li { line-height: 1.7; overflow-wrap: anywhere; margin-bottom: 4px; }
+/* Transcript lines with a time to jump the player to. */
+.ts-line { margin: 0 0 6px; white-space: normal; }
+.transcript-hit { padding: 8px 0; border-bottom: 1px solid var(--line-soft); }
+.transcript-hit:last-child { border-bottom: 0; }
+.transcript-hit-snippet { color: var(--ink-soft); font-size: 0.875rem; line-height: 1.7; overflow-wrap: anywhere; }
+.transcript-hit-snippet mark { background: var(--warn-tint); color: var(--ink); padding: 0 2px; }
+.ts-jump { font: 600 0.78rem/1.4 ui-monospace, Consolas, monospace; color: var(--brand-dark); background: var(--brand-tint); border: 1px solid var(--brand-tint-2); border-radius: var(--radius); padding: 0 6px; margin-right: 8px; vertical-align: 1px; }
+.ts-jump:hover, .ts-jump:focus-visible { background: var(--brand-tint-2); }
