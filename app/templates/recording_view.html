@@ -9,8 +9,8 @@
     <h1 class="fs-3 mb-1"><svg class="icon"><use href="{{ '#i-video' if meeting.mode == 'online' else '#i-users' }}"/></svg>{{ meeting.title }}</h1>
     <div class="text-secondary"><svg class="icon"><use href="#i-clock"/></svg>{{ recording.created_at | dt(tz) }} · {{ meeting.host.display_name }} · {{ 'Online' if meeting.mode == 'online' else 'In-person' }} · {{ recording.total_duration_ms | duration }} · {{ recording.total_bytes | filesize }}</div>
   </div>
-  <div class="d-flex align-items-center gap-2">
-    <span class="pill pill-{{ recording.status }}">{{ recording.status }}</span>
+  <div class="d-flex flex-wrap align-items-center gap-2">
+    <span class="pill pill-{{ recording.status }}">{{ recording.status | recording_status }}</span>
     {% if can_delete %}
     <button class="btn btn-outline-danger btn-sm" hx-delete="/recordings/{{ recording.id }}" hx-confirm="Delete this recording permanently? This cannot be undone." hx-swap="none"><svg class="icon"><use href="#i-trash"/></svg>Delete</button>
     {% endif %}
@@ -22,7 +22,7 @@
 {% elif recording.status == 'failed' %}
 <div class="alert alert-secondary" role="status">Nothing was recorded.</div>
 {% elif recording.status in ['recording', 'uploading'] %}
-<div class="alert alert-info" role="status">This recording is still being saved. Refresh in a moment.</div>
+<div class="alert alert-info" role="status">This recording is still being saved. <a href="/recordings/{{ recording.id }}">Refresh</a> in a moment.</div>
 {% endif %}
 
 {% if links %}
@@ -36,7 +36,7 @@
   <h2><svg class="icon"><use href="#i-play"/></svg>Parts</h2>
   <ol class="list-group list-group-numbered" id="part-list">
     {% for l in links %}
-    <li class="list-group-item d-flex justify-content-between align-items-center" data-part="{{ l.n }}">
+    <li class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2" data-part="{{ l.n }}">
       <span>Part {{ l.n }} · {{ l.duration_ms | duration }} · {{ l.size | filesize }}</span>
       <span class="d-flex gap-2">
         <button class="btn btn-sm btn-outline-primary" type="button" data-play="{{ l.n }}"><svg class="icon"><use href="#i-play"/></svg>Play</button>
@@ -50,20 +50,36 @@
 {% if can_transcript and recording.status in ['ready', 'partial'] %}
 <div class="card ticks mt-4"><div class="card-body">
   <h2><svg class="icon"><use href="#i-doc"/></svg>Transcript</h2>
-  <p class="text-secondary small">Free - generated on this server with open-source speech recognition, not sent to any third party.</p>
-  {% if recording.transcript_status == 'ready' %}
-  <div id="transcript-result">
-    <p id="transcript-text" class="transcript-text">{{ recording.transcript_text }}</p>
-    <button id="btn-download-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download .txt</button>
+  <p class="text-secondary small">Free open-source speech recognition (no paid service). Please check important details against the recording.</p>
+  <div id="transcript-controls" class="d-flex flex-wrap align-items-center gap-2{% if recording.transcript_status == 'ready' %} d-none{% endif %}">
+    <button id="btn-generate-transcript" type="button" class="btn btn-primary btn-sm"{% if recording.transcript_status == 'processing' %} disabled{% endif %}><svg class="icon"><use href="#i-doc"/></svg>{% if recording.transcript_status == 'failed' %}Try again{% else %}Generate transcript{% endif %}</button>
+    <span id="transcript-spinner" class="spinner-border spinner-border-sm text-secondary{% if recording.transcript_status != 'processing' %} d-none{% endif %}" aria-hidden="true"></span>
+    <span id="transcript-status" class="small{% if recording.transcript_status == 'failed' %} text-danger{% else %} text-secondary{% endif %}" role="status">
+      {%- if recording.transcript_status == 'failed' %}{{ recording.transcript_error or "The last attempt failed. Please try again." }}
+      {%- elif recording.transcript_status == 'processing' %}Transcribing - please keep this page open until it finishes…{% endif -%}
+    </span>
   </div>
-  {% else %}
-  <button id="btn-generate-transcript" type="button" class="btn btn-primary btn-sm">Generate transcript</button>
-  <span id="transcript-status" class="text-secondary small ms-2" aria-live="polite">{% if recording.transcript_status == 'failed' %}The last attempt failed - try again.{% endif %}</span>
-  <div id="transcript-result" class="d-none mt-2">
-    <p id="transcript-text" class="transcript-text"></p>
-    <button id="btn-download-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download .txt</button>
+  <div id="transcript-result" class="{% if recording.transcript_status != 'ready' %}d-none {% endif %}mt-2">
+    <div id="transcript-lines" class="transcript-text d-none" lang="bn" tabindex="0" role="region" aria-label="Transcript with times"></div>
+    <p id="transcript-text" class="transcript-text" lang="bn" tabindex="0" role="region" aria-label="Transcript">{{ recording.transcript_text if recording.transcript_status == 'ready' else '' }}</p>
+    <div class="d-flex flex-wrap gap-2">
+      <button id="btn-expand-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-doc"/></svg><span class="lbl">Show full transcript</span></button>
+      <button type="button" class="btn btn-sm btn-outline-secondary" data-copy="#transcript-text"><svg class="icon"><use href="#i-doc"/></svg><span class="copy-label">Copy transcript</span></button>
+      <button id="btn-download-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download .txt</button>
+      <button id="btn-regenerate-transcript" type="button" class="btn btn-sm btn-outline-secondary" data-confirm-text="Make the transcript again? The current transcript and summary will be replaced."><svg class="icon"><use href="#i-doc"/></svg>Regenerate</button>
+    </div>
   </div>
-  {% endif %}
+</div></div>
+<div class="card ticks mt-4{% if recording.transcript_status != 'ready' %} d-none{% endif %}" id="insights-card"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-doc"/></svg>Meeting summary</h2>
+  <p class="text-secondary small">Picked out of the transcript automatically (free, no AI service). It quotes what was said and can miss things - please review it before sharing.</p>
+  <p id="insights-status" class="small text-secondary mb-1" role="status">Loading…</p>
+  <div id="insights-body" lang="bn"></div>
+  <textarea id="summary-text" class="visually-hidden" tabindex="-1" aria-hidden="true" readonly></textarea>
+  <div id="summary-actions" class="d-flex flex-wrap gap-2 mt-2 d-none">
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-copy="#summary-text"><svg class="icon"><use href="#i-doc"/></svg><span class="copy-label">Copy summary</span></button>
+    <button id="btn-download-summary" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download summary .txt</button>
+  </div>
 </div></div>
 <script type="application/json" id="transcript-config">{{ transcript_config | tojson }}</script>
 {% endif %}
