@@ -60,11 +60,29 @@ def storage() -> MemoryStorage:
     return MemoryStorage()
 
 
-@pytest.fixture
-def app(engine, storage):
+@pytest_asyncio.fixture
+async def app(engine, storage):
     application = create_app()
     application.dependency_overrides[get_storage] = lambda: storage
-    return application
+    yield application
+    await _settle_transcript_jobs()
+
+
+async def _settle_transcript_jobs() -> None:
+    """Background transcript jobs must not outlive their test: they would touch a closed
+    database and keep the module-level "one job at a time" slot taken for the next test."""
+    import asyncio
+
+    from app.routers import recordings
+
+    pending = list(recordings._background_tasks)
+    if pending:
+        _done, still_running = await asyncio.wait(pending, timeout=5)
+        for task in still_running:
+            task.cancel()
+        await asyncio.gather(*still_running, return_exceptions=True)
+    recordings._transcribing.clear()
+    recordings._job_slot = asyncio.Semaphore(1)
 
 
 @pytest.fixture
