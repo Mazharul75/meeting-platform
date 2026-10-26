@@ -8,8 +8,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from sqlalchemy import Select, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.clock import utcnow
-from app.models import GuestInvite, Meeting
+from app.config import get_settings
+from app.models import GuestInvite, Meeting, Recording
 
 TITLE_MAX = 200
 DESCRIPTION_MAX = 2000
@@ -156,3 +160,32 @@ def guest_invite_state(invite: GuestInvite, meeting: Meeting, now: datetime | No
     if now > invite.valid_until:
         return "expired"
     return "ok"
+
+
+async def storage_used_bytes(db: AsyncSession) -> int:
+    """Bytes held by recordings (what the free storage quota is measured against)."""
+    used = await db.execute(
+        select(func.coalesce(func.sum(Recording.total_bytes), 0)).where(Recording.status != "deleted")
+    )
+    return int(used.scalar_one())
+
+
+def storage_nearly_full(used: int) -> bool:
+    """True when another recording could not fit: less than two parts' worth of room is left."""
+    settings = get_settings()
+    quota = settings.storage_quota_bytes
+    return bool(quota) and used >= quota - 2 * settings.max_part_bytes
+
+
+def expired_recordings_stmt() -> Select[tuple[Recording]]:
+    """Finished recordings older than RECORDING_RETENTION_DAYS (never one still being saved)."""
+    cutoff = utcnow() - timedelta(days=get_settings().recording_retention_days)
+    return select(Recording).where(
+        Recording.created_at < cutoff, Recording.status.in_(("ready", "partial", "failed"))
+    )
+
+
+async def expired_recordings_summary(db: AsyncSession) -> tuple[int, int]:
+    """(how many, how many bytes) the retention clean-up would delete."""
+    rows = (await db.execute(expired_recordings_stmt())).scalars().all()
+    return len(rows), sum(r.total_bytes or 0 for r in rows)
