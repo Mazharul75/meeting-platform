@@ -1,4 +1,4 @@
-"""Shared fixtures: in-memory SQLite database, fake storage, fake clock, HTTP client."""
+"""Shared fixtures: a SQLite database file per test, fake storage, fake clock, HTTP client."""
 from __future__ import annotations
 
 import os
@@ -18,8 +18,9 @@ os.environ.update(
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from sqlalchemy import event  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
-from sqlalchemy.pool import StaticPool  # noqa: E402
+from sqlalchemy.pool import NullPool  # noqa: E402
 
 from app import clock, db  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -33,10 +34,21 @@ _CSRF_RE = re.compile(r'name="csrf-token" content="([0-9a-f]+)"')
 
 
 @pytest_asyncio.fixture
-async def engine():
+async def engine(tmp_path):
+    # A database file per test, so every session has its own connection as on Postgres. (One
+    # shared in-memory connection let a request closing its session roll back a background
+    # transcript job's half-finished write - a test-only race.)
     eng = create_async_engine(
-        "sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+        f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}", poolclass=NullPool,
+        connect_args={"check_same_thread": False, "timeout": 30},
     )
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _wal(dbapi_conn, _record):  # type: ignore[no-untyped-def]
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")  # readers never wait for the writer
+        cur.close()
+
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     db.set_engine_for_tests(eng)
@@ -66,6 +78,9 @@ async def app(engine, storage):
     application.dependency_overrides[get_storage] = lambda: storage
     yield application
     await _settle_transcript_jobs()
+    from app.services import mailer
+
+    await mailer.settle()
 
 
 async def _settle_transcript_jobs() -> None:
@@ -136,6 +151,8 @@ def make_meeting(session):
             timezone="Asia/Dhaka",
             host_id=host.id,
             status=status,
+            waiting_room=kw.pop("waiting_room", True),
+            locked=kw.pop("locked", False),
         )
         meeting.members.append(MeetingMember(user_id=host.id, role="host"))
         for person in invited or []:

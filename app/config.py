@@ -44,6 +44,17 @@ class Settings(BaseSettings):
     # Domains a worker may register (comma-separated). Audio and the token are sent there.
     transcription_worker_hosts: str = "trycloudflare.com"
 
+    # Optional email notifications, sent either through Brevo's web API (works on Render's free
+    # plan, which blocks the SMTP ports) or through any SMTP server (company mail server, Gmail
+    # with an app password - on a paid Render plan or another host). Neither = no emails; the
+    # bell in the app works either way.
+    brevo_api_key: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587  # 587 = STARTTLS, 465 = TLS from the start
+    smtp_user: str = ""
+    smtp_password: str = ""
+    email_from: str = ""  # e.g. "CSoft Meetings <meetings@example.com>" (a verified Brevo sender)
+
     # Recording engine settings handed to the browser.
     part_seconds: int = 240
     timeslice_ms: int = 5000
@@ -86,6 +97,14 @@ class Settings(BaseSettings):
     @property
     def supabase_origin(self) -> str:
         return _origin(self.supabase_url)
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.email_from and (self.brevo_api_key or self.smtp_host))
+
+    @property
+    def email_method(self) -> str:
+        return "Brevo web API" if self.brevo_api_key else f"SMTP {self.smtp_host}:{self.smtp_port}"
 
     @property
     def livekit_configured(self) -> bool:
