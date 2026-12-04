@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% set nav = "users" %}
+{% block title %}System status{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1><svg class="icon"><use href="#i-shield"/></svg>Administration</h1><p>Checked {{ checked_at | dt(current_user.timezone) }}. <a href="/admin/system">Check again</a></p></div></div>
+{% include "_admin_tabs.html" %}
+<div class="row g-4">
+  <div class="col-md-6 col-xl-3">
+    <div class="card ticks h-100"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-disk"/></svg>Database</h2>
+      {% if database.ok %}<p class="mb-1"><span class="pill pill-active">Reachable</span></p><p class="small text-secondary mb-0">Answered in {{ database.ms }} ms{% if database.revision %} · schema {{ database.revision }}{% endif %}</p>
+      {% else %}<p class="mb-0"><span class="pill pill-bad">Not reachable</span></p>{% endif %}
+    </div></div>
+  </div>
+  <div class="col-md-6 col-xl-3">
+    <div class="card ticks h-100"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-doc"/></svg>Transcription</h2>
+      {% if worker.reachable %}<p class="mb-1"><span class="pill pill-active">Worker online</span></p>
+        <p class="small text-secondary mb-0">{{ worker.host }} · model {{ worker.model or 'unknown' }} · {{ worker.jobs_waiting or 0 }} job(s) waiting</p>
+      {% elif worker.host %}<p class="mb-1"><span class="pill pill-bad">Worker offline</span></p><p class="small text-secondary mb-0">Last address: {{ worker.host }}. Start the worker on the office PC.</p>
+      {% elif worker.configured %}<p class="mb-1"><span class="pill pill-partial">Waiting for worker</span></p><p class="small text-secondary mb-0">The worker has not reported an address recently.</p>
+      {% else %}<p class="mb-1"><span class="pill pill-partial">Built-in model</span></p><p class="small text-secondary mb-0">No worker configured: the small built-in model is used (weak for Bangla).</p>{% endif %}
+    </div></div>
+  </div>
+  <div class="col-md-6 col-xl-3">
+    <div class="card ticks h-100"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-disk"/></svg>Storage</h2>
+      <p class="mb-1">{{ storage.used | filesize }} of {{ storage.quota | filesize }} ({{ storage.percent }}%)</p>
+      <progress class="storage-meter {{ 'is-danger' if storage.percent >= 90 else 'is-warn' if storage.percent >= 70 else '' }}" value="{{ storage.percent }}" max="100" aria-label="Storage used">{{ storage.percent }}%</progress>
+      <p class="small text-secondary mb-0">Recordings older than {{ app.retention_days }} days can be cleaned up from the dashboard.</p>
+    </div></div>
+  </div>
+  <div class="col-md-6 col-xl-3">
+    <div class="card ticks h-100"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-signal"/></svg>Application</h2>
+      <ul class="list-unstyled small mb-0">
+        <li>Version: <strong>{{ app.version }}</strong> ({{ app.env }})</li>
+        <li>Python {{ app.python }}</li>
+        <li>Video service: {{ 'configured' if app.video else 'not configured' }}</li>
+        <li>Error reporting: {{ 'on' if app.errors else 'off' }}</li>
+      </ul>
+    </div></div>
+  </div>
+</div>
+<div class="card ticks mt-4"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-list"/></svg>Usage</h2>
+  <div class="stat-row">
+    <div class="stat-box"><div class="stat-value">{{ counts.users }}</div><div class="stat-label">Active accounts</div></div>
+    <div class="stat-box"><div class="stat-value">{{ counts.meetings }}</div><div class="stat-label">Meetings</div></div>
+    <div class="stat-box"><div class="stat-value">{{ counts.recordings }}</div><div class="stat-label">Recordings</div></div>
+    <div class="stat-box"><div class="stat-value">{{ counts.transcripts }}</div><div class="stat-label">Transcripts</div></div>
+  </div>
+</div></div>
+<div class="card ticks mt-4"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-bell"/></svg>Email notifications</h2>
+  {% if email.result %}<div class="alert {{ 'alert-success' if email.result.ok else 'alert-danger' }}" role="status">{{ email.result.text }}</div>{% endif %}
+  {% if email.configured %}
+    <p class="mb-2"><span class="pill pill-active">Set up</span> Sending through <strong>{{ email.method }}</strong> as {{ email.sender }}.</p>
+  {% else %}
+    <p class="mb-2"><span class="pill pill-partial">Off</span> Notifications appear only under the bell. To also email them, set <code>EMAIL_FROM</code> and <code>BREVO_API_KEY</code> on the server (free Brevo account; works on Render's free plan), or <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code> and <code>SMTP_PASSWORD</code> for a mail server (Render's free plan blocks those ports).</p>
+  {% endif %}
+  <form method="post" action="/admin/system/test-email" class="m-0">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn btn-outline-primary" type="submit" {{ 'disabled' if not email.configured }}><svg class="icon"><use href="#i-bell"/></svg>Send a test email to me</button>
+  </form>
+</div></div>
+{% endblock %}

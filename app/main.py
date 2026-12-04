@@ -17,14 +17,19 @@ from app.config import Settings, get_settings
 from app.deps import AuthRequired, protect
 from app.logging_setup import setup_logging
 from app.routers import (
+    account,
     admin,
+    admin_tools,
     auth,
+    collab,
     dev,
     guests,
     health,
     livekit,
     local_storage,
     meetings,
+    notifications,
+    password_reset,
     recordings,
     transcription_worker,
 )
@@ -96,11 +101,16 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(meetings.router)
+    app.include_router(collab.router)
+    app.include_router(notifications.router)
+    app.include_router(account.router)
+    app.include_router(password_reset.router)
     app.include_router(livekit.router)
     app.include_router(guests.router)
     app.include_router(recordings.router)
     app.include_router(transcription_worker.router)
     app.include_router(admin.router)
+    app.include_router(admin_tools.router)
     app.include_router(dev.router)
     app.include_router(local_storage.router)
 

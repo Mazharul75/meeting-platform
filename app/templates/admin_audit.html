@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% set nav = "users" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1><svg class="icon"><use href="#i-shield"/></svg>Administration</h1><p>Every sign-in, recording, download, deletion and admin change, newest first.</p></div></div>
+{% include "_admin_tabs.html" %}
+<form class="d-flex flex-wrap align-items-end gap-2 mb-3" method="get" action="/admin/audit">
+  <div>
+    <label class="form-label small mb-1" for="audit-action">Show</label>
+    <select class="form-select form-select-sm" id="audit-action" name="action">
+      <option value="">Everything</option>
+      {% for g in groups %}<option value="{{ g }}."{% if action == g ~ '.' %} selected{% endif %}>{{ g | capitalize }}</option>{% endfor %}
+    </select>
+  </div>
+  <button class="btn btn-sm btn-outline-primary" type="submit"><svg class="icon"><use href="#i-search"/></svg>Filter</button>
+  <a class="btn btn-sm btn-outline-secondary" href="/admin/audit.csv{% if action %}?action={{ action | urlencode }}{% endif %}"><svg class="icon"><use href="#i-download"/></svg>Download CSV</a>
+</form>
+<div class="card ticks"><div class="card-body">
+  {% if entries %}
+  <div class="table-responsive"><table class="table table-sm align-middle mb-0">
+    <thead><tr><th scope="col">Time</th><th scope="col">Who</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col">IP</th><th scope="col">Details</th></tr></thead>
+    <tbody>
+    {% for row in entries %}
+      <tr>
+        <td class="text-nowrap">{{ row.entry.at | dt(tz) }}</td>
+        <td>{{ row.actor or '—' }}</td>
+        <td><code>{{ row.entry.action }}</code></td>
+        <td class="small text-secondary">{{ row.entry.target_type or '' }}{% if row.entry.target_id %} {{ row.entry.target_id[:8] }}{% endif %}</td>
+        <td class="small text-secondary">{{ row.entry.ip or '' }}</td>
+        <td class="small text-break">{{ row.details }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="text-secondary mb-0">Nothing recorded yet{% if action %} for this filter{% endif %}.</p>
+  {% endif %}
+  <nav class="d-flex gap-2 mt-3" aria-label="Audit log pages">
+    {% if page > 1 %}<a class="btn btn-sm btn-outline-secondary" href="/admin/audit?page={{ page - 1 }}{% if action %}&amp;action={{ action | urlencode }}{% endif %}"><svg class="icon"><use href="#i-back"/></svg>Newer</a>{% endif %}
+    {% if has_more %}<a class="btn btn-sm btn-outline-secondary" href="/admin/audit?page={{ page + 1 }}{% if action %}&amp;action={{ action | urlencode }}{% endif %}"><svg class="icon"><use href="#i-arrow"/></svg>Older</a>{% endif %}
+  </nav>
+</div></div>
+{% endblock %}

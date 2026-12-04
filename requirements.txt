@@ -5,6 +5,7 @@ asyncpg==0.31.0
 fastapi==0.141.1
 httpx==0.28.1
 icalendar==7.3.0
+segno==1.6.6  # QR code for setting up two-step sign-in (pure Python, BSD)
 Jinja2==3.1.6
 pydantic==2.13.5
 pydantic-settings==2.15.0

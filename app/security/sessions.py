@@ -42,6 +42,12 @@ def set_cookie(response: Response, name: str, value: str, max_age: int | None) -
     )
 
 
+def clear_cookie(response: Response, name: str) -> None:
+    """Removes a cookie. The removal must carry the same Secure flag: browsers ignore a
+    Set-Cookie for a "__Host-" cookie without it, so the old cookie would otherwise stay."""
+    response.delete_cookie(name, path="/", secure=get_settings().cookie_secure, httponly=True, samesite="lax")
+
+
 async def create_session(db: AsyncSession, user: User, request: Request) -> tuple[str, Session]:
     settings = get_settings()
     now = utcnow()
@@ -94,6 +100,7 @@ async def destroy_user_sessions(db: AsyncSession, user_id: uuid.UUID) -> None:
 __all__ = [
     "User",
     "anon_cookie_name",
+    "clear_cookie",
     "cookie_name",
     "create_session",
     "destroy_session",

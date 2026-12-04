@@ -123,7 +123,7 @@ async def test_only_host_can_end_and_it_closes_the_room(login_as, make_user, mak
 async def test_guest_gets_token_and_own_identity_each_time(login_as, make_user, make_meeting, make_client, monkeypatch):
     _configure_livekit(monkeypatch)
     host = await make_user("h@x.com")
-    m = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5))
+    m = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5), waiting_room=False)
     c = await login_as(host)
     r = await c.post(f"/meetings/{m.id}/guest-links", data={"csrf_token": c.csrf, "label": "Client"})
     token = re.search(r"/join/([\w-]+)", r.text).group(1)
@@ -144,7 +144,7 @@ async def test_guest_gets_token_and_own_identity_each_time(login_as, make_user, 
 async def test_guest_cannot_join_room_of_another_meeting(login_as, make_user, make_meeting, make_client, monkeypatch):
     _configure_livekit(monkeypatch)
     host = await make_user("h@x.com")
-    m1 = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5), title="one")
+    m1 = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5), title="one", waiting_room=False)
     await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5), title="two")
     c = await login_as(host)
     r = await c.post(f"/meetings/{m1.id}/guest-links", data={"csrf_token": c.csrf})
@@ -163,7 +163,7 @@ async def test_guest_cannot_join_room_of_another_meeting(login_as, make_user, ma
 async def test_guest_participants_endpoint_scoped_to_own_meeting(login_as, make_user, make_meeting, make_client, monkeypatch):
     _configure_livekit(monkeypatch)
     host = await make_user("h@x.com")
-    m = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5))
+    m = await make_meeting(host, start=datetime.now(UTC) + timedelta(minutes=5), waiting_room=False)
     c = await login_as(host)
     r = await c.post(f"/meetings/{m.id}/guest-links", data={"csrf_token": c.csrf})
     token = re.search(r"/join/([\w-]+)", r.text).group(1)

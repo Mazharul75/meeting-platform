@@ -49,6 +49,19 @@ class ParticipantNotFound(Exception):
     """The identity is not currently in the room (they may have already left)."""
 
 
+async def remove_participant(settings: Settings, room_name: str, identity: str) -> None:
+    """Host moderation: disconnects one participant. Their token is for this room only and
+    expires in 10 minutes; the caller also blocks them from getting a new one."""
+    client = api.LiveKitAPI(settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret)
+    try:
+        try:
+            await client.room.remove_participant(api.RoomParticipantIdentity(room=room_name, identity=identity))
+        except Exception as exc:  # noqa: BLE001 - the LiveKit SDK raises a generic error for 404s
+            raise ParticipantNotFound(identity) from exc
+    finally:
+        await client.aclose()
+
+
 async def mute_participant_microphone(settings: Settings, room_name: str, identity: str) -> bool:
     """Host-only moderation: force-mutes one participant's microphone.
 

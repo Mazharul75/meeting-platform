@@ -14,6 +14,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.deps import admin_user
 from app.models import User
+from app.routers.account import turn_off_two_step
 from app.security import ratelimit, sessions
 from app.security.passwords import hash_password, validate_new_password
 from app.services import audit
@@ -158,3 +159,19 @@ async def activate(
     await audit.log(db, "user.activate", actor=admin.id, target_type="user", target_id=target.id, request=request)
     await db.commit()
     return RedirectResponse("/admin/users?ok=activated", status_code=303)
+
+
+@router.post("/users/{user_id}/two-step-off", response_model=None)
+async def two_step_off(
+    request: Request,
+    user_id: uuid.UUID,
+    admin: User = Depends(admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """For someone who lost both their phone and their recovery codes."""
+    target = await _target(db, user_id)
+    turn_off_two_step(target)
+    await sessions.destroy_user_sessions(db, target.id)
+    await audit.log(db, "user.two_step_off", actor=admin.id, target_type="user", target_id=target.id, request=request)
+    await db.commit()
+    return RedirectResponse("/admin/users?ok=two_step_off", status_code=303)

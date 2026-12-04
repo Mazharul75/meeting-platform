@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% set nav = "calendar" %}
+{% block title %}Calendar{% endblock %}
+{% block content %}
+{% set tz = current_user.timezone %}
+<div class="page-head">
+  <h1><svg class="icon"><use href="#i-cal"/></svg>{{ first.strftime('%B %Y') }}</h1>
+  <div class="d-flex flex-wrap gap-2">
+    <a class="btn btn-outline-secondary btn-sm" href="/calendar?month={{ prev_month }}"><svg class="icon"><use href="#i-back"/></svg>Previous</a>
+    <a class="btn btn-outline-secondary btn-sm" href="/calendar"><svg class="icon"><use href="#i-cal"/></svg>Today</a>
+    <a class="btn btn-outline-secondary btn-sm" href="/calendar?month={{ next_month }}">Next<svg class="icon icon-after"><use href="#i-arrow"/></svg></a>
+    <a class="btn btn-primary btn-sm" href="/meetings/new"><svg class="icon"><use href="#i-plus"/></svg>Schedule meeting</a>
+  </div>
+</div>
+
+<div class="card ticks calendar-card d-none d-md-block"><div class="card-body p-0">
+  <table class="calendar-grid" aria-label="Meetings in {{ first.strftime('%B %Y') }}">
+    <thead><tr>{% for d in day_names %}<th scope="col">{{ d }}</th>{% endfor %}</tr></thead>
+    <tbody>
+      {% for week in weeks %}
+      <tr>
+        {% for day in week %}
+        {% set items = by_day.get(day, []) %}
+        <td class="{{ 'other-month' if day.month != first.month }} {{ 'is-today' if day == today }}">
+          <div class="cal-day">{{ day.day }}</div>
+          {% for m in items[:3] %}
+          <a class="cal-item pill-{{ m.status }}" href="/meetings/{{ m.id }}"><span class="cal-time">{{ m.scheduled_start | time(tz) }}</span> {{ m.title }}</a>
+          {% endfor %}
+          {% if items|length > 3 %}<div class="cal-more">+{{ items|length - 3 }} more</div>{% endif %}
+        </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div></div>
+
+{# Phones: the same month as a simple list of days that have meetings. #}
+<div class="d-md-none">
+  {% set ns = namespace(any=false) %}
+  {% for week in weeks %}{% for day in week if day.month == first.month and by_day.get(day) %}
+  {% set ns.any = true %}
+  <div class="card ticks mb-2"><div class="card-body py-2">
+    <div class="fw-semibold {{ 'text-primary' if day == today }}">{{ day.strftime('%a %d %b') }}</div>
+    {% for m in by_day[day] %}
+    <a class="d-block" href="/meetings/{{ m.id }}"><span class="cal-time">{{ m.scheduled_start | time(tz) }}</span> {{ m.title }}</a>
+    {% endfor %}
+  </div></div>
+  {% endfor %}{% endfor %}
+  {% if not ns.any %}<div class="empty-state card ticks card-body"><p class="mb-0">No meetings this month.</p></div>{% endif %}
+</div>
+{% endblock %}

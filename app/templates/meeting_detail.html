@@ -69,6 +69,74 @@
       {% endif %}
     </div></div>
 
+    <div class="card ticks mb-4" id="agenda"><div class="card-body">
+      <div class="d-flex justify-content-between align-items-baseline">
+        <h2><svg class="icon"><use href="#i-list"/></svg>Agenda</h2>
+        {% if agenda %}<span class="text-secondary small">{{ agenda|length }} item(s), about {{ agenda_minutes }} min</span>{% endif %}
+      </div>
+      {% if agenda %}
+      <ol class="agenda-list">
+        {% for item in agenda %}
+        <li class="{{ 'agenda-done' if item.done }}">
+          <span class="agenda-title">{{ item.title }}</span>
+          <span class="text-secondary small">{{ item.minutes }} min{% if item.done %} · done{% endif %}</span>
+          {% if can.edit_meeting %}
+          <form method="post" action="/meetings/{{ meeting.id }}/agenda/{{ item.id }}/delete" class="d-inline m-0" data-confirm="Remove this agenda item?">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn btn-link btn-sm text-danger p-0 ms-2" type="submit"><svg class="icon"><use href="#i-trash"/></svg>Remove</button>
+          </form>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}<p class="text-secondary">No agenda yet.{% if can.edit_meeting %} Add the topics so everyone can prepare.{% endif %}</p>{% endif %}
+      {% if can.edit_meeting and meeting.status in ['scheduled','live'] %}
+      <form method="post" action="/meetings/{{ meeting.id }}/agenda" class="row g-2 align-items-end">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="col-sm-8"><label class="form-label small mb-1" for="agenda-title">Topic</label>
+          <input class="form-control" id="agenda-title" name="title" maxlength="200" required placeholder="e.g. Budget review"></div>
+        <div class="col-6 col-sm-2"><label class="form-label small mb-1" for="agenda-min">Minutes</label>
+          <input class="form-control" id="agenda-min" name="minutes" type="number" min="1" max="480" value="10"></div>
+        <div class="col-6 col-sm-2"><button class="btn btn-outline-primary w-100" type="submit"><svg class="icon"><use href="#i-plus"/></svg>Add</button></div>
+      </form>
+      {% endif %}
+    </div></div>
+
+    <div class="card ticks mb-4" id="notes"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-list"/></svg>Shared notes</h2>
+      <p class="text-secondary small">Everyone invited can write here, before, during and after the meeting. Saved automatically.</p>
+      <div class="notes-editor" data-notes-url="/api/meetings/{{ meeting.id }}/notes" data-notes-version="{{ meeting.notes_updated_at.isoformat() if meeting.notes_updated_at else '' }}">
+        <label class="visually-hidden" for="notes-text">Shared notes</label>
+        <textarea id="notes-text" class="form-control notes-text" rows="8" maxlength="20000" placeholder="Decisions, action items, links…">{{ meeting.notes }}</textarea>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2">
+          <span class="notes-status small text-secondary" aria-live="polite">{% if meeting.notes_updated_at %}Saved {{ meeting.notes_updated_at | dt(tz, false) }}{% endif %}</span>
+          <span class="notes-conflict d-none small">
+            <span class="text-danger">Someone else saved newer notes.</span>
+            <button type="button" class="btn btn-sm btn-outline-secondary notes-load-theirs">Load their version</button>
+            <button type="button" class="btn btn-sm btn-outline-primary notes-keep-mine">Keep mine</button>
+          </span>
+        </div>
+      </div>
+    </div></div>
+
+    {% if polls %}
+    <div class="card ticks mb-4" id="polls"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-poll"/></svg>Polls</h2>
+      {% for p in polls %}
+      <div class="poll-result mb-3">
+        <div class="fw-semibold">{{ p.question }} <span class="pill {{ 'pill-live' if p.status == 'open' else 'pill-deactivated' }}">{{ p.status|capitalize }}</span></div>
+        {% if p.counts is not none %}
+        {% for opt in p.options %}
+        {% set n = p.counts[loop.index0] %}
+        <div class="poll-bar-row"><span>{{ opt }}</span><meter class="poll-meter" min="0" max="{{ [p.total, 1]|max }}" value="{{ n }}"></meter><span class="small text-secondary">{{ n }}</span></div>
+        {% endfor %}
+        <div class="small text-secondary">{{ p.total }} vote(s)</div>
+        {% else %}<div class="small text-secondary">Vote in the meeting room to see the results.</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div></div>
+    {% endif %}
+
     <div class="card ticks"><div class="card-body">
       <h2><svg class="icon"><use href="#i-video"/></svg>Recordings</h2>
       {% if recordings %}
@@ -85,6 +153,25 @@
   </div>
 
   <div class="col-lg-5">
+    {% if series %}
+    <div class="card ticks mb-4"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-cal"/></svg>Recurring series</h2>
+      {% set position = (series | map(attribute='id') | list).index(meeting.id) + 1 %}
+      <p class="text-secondary small">Meeting {{ position }} of {{ series|length }}.</p>
+      <ul class="list-unstyled mb-3 series-list">
+        {% for s in series %}
+        <li>{% if s.id == meeting.id %}<strong>{{ s.scheduled_start | dt(tz, false) }} (this meeting)</strong>{% else %}<a href="/meetings/{{ s.id }}">{{ s.scheduled_start | dt(tz, false) }}</a>{% endif %}
+          {% if s.status == 'cancelled' %}<span class="pill pill-deactivated">Cancelled</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% if can.edit_meeting and meeting.status == 'scheduled' %}
+      <form method="post" action="/meetings/{{ meeting.id }}/cancel-series" class="m-0" data-confirm="Cancel this meeting and every later meeting in the series?">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn-outline-danger btn-sm" type="submit"><svg class="icon"><use href="#i-x"/></svg>Cancel this and later meetings</button>
+      </form>
+      {% endif %}
+    </div></div>
+    {% endif %}
     {% if can.edit_meeting and meeting.status in ['scheduled','live'] and uninvited_staff %}
     <div class="card ticks mb-4"><div class="card-body">
       <h2><svg class="icon"><use href="#i-users"/></svg>Invite more staff</h2>
@@ -96,6 +183,23 @@
         {% endfor %}
         <button class="btn btn-outline-primary btn-sm mt-2" type="submit"><svg class="icon"><use href="#i-plus"/></svg>Invite selected</button>
       </form>
+    </div></div>
+    {% endif %}
+
+    {% if can.edit_meeting and attendance %}
+    <div class="card ticks mb-4" id="attendance"><div class="card-body">
+      <div class="d-flex justify-content-between align-items-baseline gap-2">
+        <h2><svg class="icon"><use href="#i-users"/></svg>Attendance</h2>
+        <a class="btn btn-outline-secondary btn-sm" href="/meetings/{{ meeting.id }}/attendance.csv"><svg class="icon"><use href="#i-download"/></svg>Download CSV</a>
+      </div>
+      <div class="table-responsive"><table class="table table-sm mb-0">
+        <thead><tr><th scope="col">Name</th><th scope="col">Joined</th><th scope="col">Minutes</th></tr></thead>
+        <tbody>
+          {% for a in attendance %}
+          <tr><td>{{ a.name }} <span class="text-secondary small">{{ a.kind }}</span></td><td>{{ a.first_joined | time(tz) }}</td><td>{{ a.minutes }}{% if a.visits > 1 %} <span class="small text-secondary">({{ a.visits }} visits)</span>{% endif %}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table></div>
     </div></div>
     {% endif %}
 
@@ -112,6 +216,16 @@
           <button class="btn btn-outline-secondary" type="button" data-copy="#new-guest-link"><svg class="icon"><use href="#i-link"/></svg><span class="copy-label">Copy</span></button>
         </div>
       </div>
+      {% endif %}
+      {% if can.moderate and meeting.status in ['scheduled','live'] %}
+      <form method="post" action="/meetings/{{ meeting.id }}/settings" class="d-flex flex-wrap align-items-center gap-2 mb-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-check form-switch m-0">
+          <input class="form-check-input" type="checkbox" role="switch" id="waiting-room" name="waiting_room" {{ 'checked' if meeting.waiting_room }}>
+          <label class="form-check-label" for="waiting-room">Waiting room: guests wait until you let them in</label>
+        </div>
+        <button class="btn btn-sm btn-outline-secondary" type="submit">Save</button>
+      </form>
       {% endif %}
       {% if meeting.status in ['scheduled','live'] %}
       <form method="post" action="/meetings/{{ meeting.id }}/guest-links" class="d-flex gap-2 mb-3">
@@ -143,3 +257,4 @@
   </div>
 </div>
 {% endblock %}
+{% block scripts %}<script type="module" src="{{ static('js/notes.js') }}"></script>{% endblock %}

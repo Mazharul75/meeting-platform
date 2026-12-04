@@ -7,7 +7,13 @@
     <h1>Dashboard</h1>
     <p>Welcome back, {{ current_user.display_name }}.</p>
   </div>
-  <a class="btn btn-primary ticks" href="/meetings/new"><svg class="icon"><use href="#i-cal"/></svg>Schedule meeting</a>
+  <div class="d-flex flex-wrap gap-2">
+    <form method="post" action="/meetings/instant" class="m-0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn btn-outline-primary" type="submit"><svg class="icon"><use href="#i-video"/></svg>Meet now</button>
+    </form>
+    <a class="btn btn-primary ticks" href="/meetings/new"><svg class="icon"><use href="#i-cal"/></svg>Schedule meeting</a>
+  </div>
 </div>
 
 <div class="row g-4">

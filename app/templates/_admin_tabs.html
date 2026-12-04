@@ -1,0 +1,7 @@
+<nav class="admin-tabs mb-4" aria-label="Admin sections">
+  <a href="/admin/users" class="{{ 'active' if admin_tab == 'users' }}"{% if admin_tab == 'users' %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-users"/></svg>Accounts</a>
+  <a href="/admin/vocabulary" class="{{ 'active' if admin_tab == 'vocabulary' }}"{% if admin_tab == 'vocabulary' %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-doc"/></svg>Transcript vocabulary</a>
+  <a href="/admin/usage" class="{{ 'active' if admin_tab == 'usage' }}"{% if admin_tab == 'usage' %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-poll"/></svg>Usage</a>
+  <a href="/admin/system" class="{{ 'active' if admin_tab == 'system' }}"{% if admin_tab == 'system' %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-signal"/></svg>System status</a>
+  <a href="/admin/audit" class="{{ 'active' if admin_tab == 'audit' }}"{% if admin_tab == 'audit' %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-list"/></svg>Audit log</a>
+</nav>

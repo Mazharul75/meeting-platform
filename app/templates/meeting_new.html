@@ -39,6 +39,21 @@
   </div>
   {% if errors.start %}<div class="text-danger small mb-3">{{ errors.start }}</div>{% endif %}
 
+  <div class="row g-3 mb-3">
+    <div class="col-sm-7">
+      <label class="form-label" for="repeat"><svg class="icon"><use href="#i-cal"/></svg>Repeat</label>
+      <select class="form-select {{ 'is-invalid' if errors.repeat }}" id="repeat" name="repeat">
+        {% for key, label in repeats.items() %}<option value="{{ key }}" {{ 'selected' if (values.repeat or 'none') == key }}>{{ label }}</option>{% endfor %}
+      </select>
+      {% if errors.repeat %}<div class="invalid-feedback">{{ errors.repeat }}</div>{% endif %}
+    </div>
+    <div class="col-sm-5">
+      <label class="form-label" for="repeat_count">Number of meetings</label>
+      <input class="form-control" id="repeat_count" name="repeat_count" type="number" min="2" max="12" value="{{ values.repeat_count or 4 }}">
+      <div class="form-text">Used when the meeting repeats (2 to 12).</div>
+    </div>
+  </div>
+
   <div class="mb-3">
     <span class="form-label d-block"><svg class="icon"><use href="#i-mode"/></svg>Mode</span>
     <div class="segmented" role="radiogroup" aria-label="Meeting mode">

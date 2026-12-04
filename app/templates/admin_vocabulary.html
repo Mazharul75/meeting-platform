@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% set nav = "users" %}
+{% block title %}Transcript vocabulary{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1><svg class="icon"><use href="#i-shield"/></svg>Administration</h1><p>Company words for better transcripts.</p></div></div>
+{% include "_admin_tabs.html" %}
+{% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
+{% if problems %}<div class="alert alert-danger" role="alert"><strong>Not saved.</strong><ul class="mb-0">{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul></div>{% endif %}
+<div class="row g-4">
+  <div class="col-lg-7">
+    <div class="card ticks"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-doc"/></svg>Rules</h2>
+      <form method="post" action="/admin/vocabulary">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="form-label" for="rules">One rule per line</label>
+        <textarea class="form-control font-monospace vocab-box" id="rules" name="rules" rows="14" maxlength="20000" spellcheck="false" placeholder="{{ example }}">{{ text_value }}</textarea>
+        <div class="form-text mb-3"><code>wrong =&gt; right</code> fixes a word in every new transcript. A line with only a word or name tells the English model to listen for it. Lines starting with <code>#</code> are notes.</div>
+        <button class="btn btn-primary" type="submit"><svg class="icon"><use href="#i-doc"/></svg>Save vocabulary</button>
+      </form>
+    </div></div>
+  </div>
+  <div class="col-lg-5">
+    <div class="card ticks"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-list"/></svg>In use now</h2>
+      <p class="small text-secondary">{{ corrections | length }} correction{{ '' if corrections | length == 1 else 's' }}, {{ terms | length }} listening term{{ '' if terms | length == 1 else 's' }}.</p>
+      {% if corrections %}
+      <h3 class="fs-6">Corrections</h3>
+      <ul class="small">{% for wrong, right in corrections %}<li><span class="text-secondary">{{ wrong }}</span> → <strong>{{ right }}</strong></li>{% endfor %}</ul>
+      {% endif %}
+      {% if terms %}
+      <h3 class="fs-6">Listening terms</h3>
+      <p class="small">{{ terms | join(', ') }}</p>
+      {% endif %}
+      <p class="small text-secondary mb-0">Corrections apply to whole words only, in Bangla or English script. Hand edits made on a recording page are never changed by these rules.</p>
+    </div></div>
+  </div>
+</div>
+{% endblock %}

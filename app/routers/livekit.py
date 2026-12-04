@@ -14,7 +14,7 @@ from app.deps import current_user
 from app.models import User
 from app.security import permissions as perm
 from app.security import ratelimit
-from app.services import audit, livekit_tokens, participant_names
+from app.services import audit, collab, livekit_tokens, participant_names
 from app.services.e2ee_keys import meeting_e2ee_key
 from app.services.meetings import transition
 
@@ -34,10 +34,12 @@ async def issue_token(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     ratelimit.enforce(f"lk_token:{user.id}", 30, 60)
-    meeting, _ = await perm.require_meeting_access(db, user, meeting_id, "join_room")
+    meeting, role = await perm.require_meeting_access(db, user, meeting_id, "join_room")
     _require_livekit()
     if meeting.status not in ("scheduled", "live"):
         raise HTTPException(status_code=409, detail="This meeting is closed.")
+    if meeting.locked and not perm.is_allowed(role, "moderate"):
+        return JSONResponse({"error": "locked", "message": "The host has locked this meeting."}, status_code=423)
     settings = get_settings()
     if meeting.status == "scheduled":
         transition(meeting, "live")
@@ -47,6 +49,7 @@ async def issue_token(
     identity = livekit_tokens.new_identity()
     participant_names.register(room_name, identity, user.display_name)
     token = livekit_tokens.create_join_token(settings, room_name, identity)
+    collab.record_join(db, meeting.id, identity, user_id=user.id)
     await audit.log(
         db, "livekit.token", actor=user.id, target_type="meeting", target_id=meeting.id, request=request,
         details={"identity": identity},
@@ -101,3 +104,34 @@ async def mute_participant(
     )
     await db.commit()
     return JSONResponse({"muted": muted})
+
+
+@router.post("/participants/{identity}/remove", response_model=None)
+async def remove_participant(
+    request: Request,
+    meeting_id: uuid.UUID,
+    identity: str,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Host-only: takes one person out of the call. A guest removed this way cannot come back
+    through the waiting room on the same browser; they would have to knock again."""
+    ratelimit.enforce(f"lk_remove:{user.id}", 30, 60)
+    meeting, _ = await perm.require_meeting_access(db, user, meeting_id, "moderate")
+    _require_livekit()
+    if len(identity) > 64 or not identity.isalnum():
+        raise HTTPException(status_code=422, detail="Invalid participant id.")
+    try:
+        await livekit_tokens.remove_participant(get_settings(), str(meeting.room_name), identity)
+    except livekit_tokens.ParticipantNotFound:
+        raise perm.not_found() from None
+    await collab.block_guest(db, meeting.id, identity)
+    visit = await collab.find_visit(db, meeting.id, identity)
+    if visit is not None:
+        collab.touch(visit, leaving=True)
+    await audit.log(
+        db, "livekit.remove", actor=user.id, target_type="meeting", target_id=meeting.id, request=request,
+        details={"identity": identity},
+    )
+    await db.commit()
+    return JSONResponse({"removed": True})

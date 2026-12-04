@@ -66,13 +66,17 @@ async def main():
         r = Recording(meeting_id=m.id, status="ready", mime_type="video/webm", part_seconds=240, parts_expected=1,
                       total_bytes=1000, total_duration_ms=60000, created_by=host.id, consent_at=start,
                       finished_at=start + timedelta(minutes=55),
-                      transcript_status="ready" if transcript else "none", transcript_text=transcript or None)
+                      transcript_status="ready" if transcript else "none", transcript_text=transcript or None,
+                      # who spoke when: Hana and Sam take turns, one sentence (5 s) each
+                      speaker_timeline=[{"name": "Hana Host" if i % 2 == 0 else "Sam Staff", "start": i * 5.0,
+                                         "end": i * 5.0 + 4.5} for i in range(40)])
         s.add(r)
         await s.flush()
         path = part_path(m.id, r.id, 1, r.mime_type)
         s.add(RecordingPart(recording_id=r.id, part_number=1, storage_path=path, size_bytes=1000, duration_ms=60000,
                             status="verified", uploaded_at=start, transcript_text=transcript or None,
-                            transcript_segments=[{"start": i * 5.0, "text": t.strip() + "।"}
+                            transcript_segments=[{"start": i * 5.0, "end": i * 5.0 + 4.0, "text": t.strip() + "।",
+                                                  "confidence": 0.3 if i == 1 else 0.9}
                                                  for i, t in enumerate(transcript.split("।")) if t.strip()] or None))
         target = Path(".dev_storage") / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +131,11 @@ def server(tmp_path_factory):
         # A worker token but no worker: transcripts show the "computer is offline" path for real.
         "TRANSCRIPTION_WORKER_TOKEN": "e2e-worker-token-" + "w" * 40,
         "TRANSCRIPTION_WORKER_URL": "",
+        # Video "configured" but pointing at a closed local port: room pages, the waiting room,
+        # polls and the other panels can be tested; the video itself never connects.
+        "LIVEKIT_URL": "ws://127.0.0.1:9",
+        "LIVEKIT_API_KEY": "e2e-key",
+        "LIVEKIT_API_SECRET": "e2e-livekit-secret-" + "s" * 30,
     }
     SERVER_STATE.update(env=env, work=work)
     py = sys.executable

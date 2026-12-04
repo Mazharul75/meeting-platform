@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% set hide_nav = true %}
+{% block title %}Enter your code{% endblock %}
+{% block bare %}
+<div class="auth-shell">
+  <div class="card auth-card ticks">
+    <div class="brand"><svg class="icon brand-mark"><use href="#i-logo"/></svg>CSoft&nbsp;<span class="hi">Meetings</span></div>
+    <p class="tagline">Two-step sign-in: open your authenticator app and type the 6-digit code it shows for CSoft Meetings.</p>
+    {% if error %}<div class="alert alert-danger text-start" role="alert">{{ error }}</div>{% endif %}
+    <form method="post" action="/login/verify" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="mb-3">
+        <label class="form-label" for="code"><svg class="icon"><use href="#i-key"/></svg>Code</label>
+        <input class="form-control code-input" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus maxlength="40" aria-describedby="code-help">
+        <div class="form-text" id="code-help">Lost your phone? Type one of your recovery codes instead (like K7QX-M2PA-9RTD). Each one works once.</div>
+      </div>
+      <button class="btn btn-primary ticks w-100" type="submit">Verify and sign in<svg class="icon icon-end"><use href="#i-arrow"/></svg></button>
+    </form>
+    <p class="auth-link"><a href="/login">Start again</a></p>
+    <p class="auth-foot">No phone and no recovery codes? Ask an administrator to turn two-step sign-in off for your account.</p>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% set nav = "users" %}
+{% block title %}Usage{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1><svg class="icon"><use href="#i-shield"/></svg>Administration</h1><p>How the platform was used in the last {{ u.days }} days (since {{ u.since | dt(current_user.timezone, false) }}).</p></div>
+  <div class="d-flex flex-wrap gap-2">
+    <nav class="btn-group" aria-label="Period">
+      {% for d in periods %}<a class="btn btn-sm {{ 'btn-primary' if d == u.days else 'btn-outline-primary' }}" href="/admin/usage?days={{ d }}"{% if d == u.days %} aria-current="page"{% endif %}><svg class="icon"><use href="#i-cal"/></svg>{{ d }} days</a>{% endfor %}
+    </nav>
+    <a class="btn btn-sm btn-outline-secondary" href="/admin/usage.csv?days={{ u.days }}"><svg class="icon"><use href="#i-download"/></svg>Download CSV</a>
+  </div>
+</div>
+{% include "_admin_tabs.html" %}
+<div class="row g-3 mb-4">
+  {% for label, value, note, icon in [
+      ("Meetings held", u.meetings_held, "%.1f hours in total" | format(u.meeting_hours), "i-video"),
+      ("People in meetings", u.active_people, "of %d active staff accounts" | format(u.staff_total), "i-users"),
+      ("Average per meeting", u.avg_attendees, "people joined (staff and guests)", "i-user"),
+      ("Guest visits", u.guest_visits, "through guest links", "i-link"),
+      ("Recordings", u.recordings, "%.1f hours recorded" | format(u.recorded_hours), "i-record"),
+      ("Transcripts", u.transcripts, "ready to read and search", "i-doc"),
+      ("Time in meetings", "%.1f h" | format(u.people_hours), "summed over everyone who joined", "i-clock"),
+      ("Busiest weekday", u.busiest_day or "-", "by meetings started", "i-cal"),
+  ] %}
+  <div class="col-6 col-lg-3">
+    <div class="card ticks h-100 stat-card"><div class="card-body">
+      <p class="stat-label"><svg class="icon"><use href="#{{ icon }}"/></svg>{{ label }}</p>
+      <p class="stat-value">{{ value }}</p>
+      <p class="stat-note">{{ note }}</p>
+    </div></div>
+  </div>
+  {% endfor %}
+</div>
+<div class="card ticks mb-4"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-poll"/></svg>Meetings per week</h2>
+  {% if u.meetings_held %}
+  <svg class="usage-chart" viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-labelledby="chart-title chart-desc">
+    <title id="chart-title">Meetings per week</title>
+    <desc id="chart-desc">{% for b in chart.bars %}Week of {{ b.label }}: {{ b.count }} meeting(s). {% endfor %}</desc>
+    <line class="chart-axis" x1="0" x2="{{ chart.width }}" y1="{{ chart.base }}" y2="{{ chart.base }}"/>
+    {% for b in chart.bars %}
+      <g>
+        <title>Week of {{ b.label }}: {{ b.count }} meeting(s), {{ b.hours }} hours</title>
+        <rect class="chart-bar" x="{{ b.x }}" y="{{ b.y }}" width="{{ b.w }}" height="{{ b.h }}" rx="3"/>
+        {% if b.count %}<text class="chart-value" x="{{ b.lx }}" y="{{ b.y - 4 }}" text-anchor="middle">{{ b.count }}</text>{% endif %}
+        {% if b.show_label %}<text class="chart-label" x="{{ b.lx }}" y="{{ chart.height - 8 }}" text-anchor="middle">{{ b.label }}</text>{% endif %}
+      </g>
+    {% endfor %}
+  </svg>
+  <p class="small text-secondary mb-0">Each bar is one week (Monday to Sunday, your time zone). Point at a bar to see its hours.</p>
+  {% else %}<p class="text-secondary mb-0">No meetings were started in this period yet.</p>{% endif %}
+</div></div>
+<div class="row g-4">
+  <div class="col-lg-6"><div class="card ticks h-100"><div class="card-body">
+    <h2><svg class="icon"><use href="#i-video"/></svg>Most active hosts</h2>
+    {% if u.top_hosts %}<div class="table-responsive"><table class="table align-middle mb-0">
+      <thead><tr><th scope="col">Host</th><th scope="col" class="text-end">Meetings</th><th scope="col" class="text-end">Hours</th></tr></thead>
+      <tbody>{% for name, n, h in u.top_hosts %}<tr><td>{{ name }}</td><td class="text-end">{{ n }}</td><td class="text-end">{{ "%.1f" | format(h) }}</td></tr>{% endfor %}</tbody>
+    </table></div>{% else %}<p class="text-secondary mb-0">Nobody hosted a meeting in this period.</p>{% endif %}
+  </div></div></div>
+  <div class="col-lg-6"><div class="card ticks h-100"><div class="card-body">
+    <h2><svg class="icon"><use href="#i-users"/></svg>Most active people</h2>
+    {% if u.top_people %}<div class="table-responsive"><table class="table align-middle mb-0">
+      <thead><tr><th scope="col">Name</th><th scope="col" class="text-end">Meetings joined</th><th scope="col" class="text-end">Hours</th></tr></thead>
+      <tbody>{% for name, n, h in u.top_people %}<tr><td>{{ name }}</td><td class="text-end">{{ n }}</td><td class="text-end">{{ "%.1f" | format(h) }}</td></tr>{% endfor %}</tbody>
+    </table></div>{% else %}<p class="text-secondary mb-0">No attendance was recorded in this period.</p>{% endif %}
+  </div></div></div>
+</div>
+<p class="small text-secondary mt-3">Counted from meeting start and end times, the attendance list and recordings. Meetings in the room count from the moment the host started them.</p>
+{% endblock %}

@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% set nav = "account" %}
+{% block title %}My account{% endblock %}
+{% block content %}
+<div class="page-head"><h1><svg class="icon"><use href="#i-user"/></svg>My account</h1></div>
+{% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
+<div class="row g-4">
+  <div class="col-lg-6">
+    <div class="card ticks mb-4"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-user"/></svg>Your details</h2>
+      <p class="small text-secondary">Signed in as <strong>{{ current_user.email }}</strong>. Ask an administrator to change the email address.</p>
+      <form method="post" action="/account/profile" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="mb-3"><label class="form-label" for="display_name">Name shown to others</label>
+          <input class="form-control {{ 'is-invalid' if errors.display_name }}" id="display_name" name="display_name" maxlength="100" required value="{{ values.display_name }}" autocomplete="name">
+          {% if errors.display_name %}<div class="invalid-feedback">{{ errors.display_name }}</div>{% endif %}</div>
+        <div class="mb-3"><label class="form-label" for="timezone"><svg class="icon"><use href="#i-globe"/></svg>Time zone</label>
+          <input class="form-control {{ 'is-invalid' if errors.timezone }}" id="timezone" name="timezone" list="timezone-list" required value="{{ values.timezone }}" aria-describedby="timezone-help">
+          <datalist id="timezone-list">{% for tz in timezones %}<option value="{{ tz }}">{% endfor %}</datalist>
+          <div id="timezone-help" class="form-text">Meeting times are shown in this time zone.</div>
+          {% if errors.timezone %}<div class="invalid-feedback">{{ errors.timezone }}</div>{% endif %}</div>
+        <div class="form-check form-switch mb-1">
+          <input class="form-check-input" type="checkbox" role="switch" id="email_notifications" name="email_notifications" {{ 'checked' if values.email_notifications }} aria-describedby="email-help">
+          <label class="form-check-label" for="email_notifications"><svg class="icon"><use href="#i-bell"/></svg>Email me invitations, cancellations and finished transcripts</label>
+        </div>
+        <div id="email-help" class="form-text mb-3">{% if email_configured %}Invitation emails include a calendar file (.ics) for Outlook or Google Calendar.{% else %}Email is not set up on this server yet, so for now notifications appear only under the bell.{% endif %}</div>
+        <button class="btn btn-primary" type="submit"><svg class="icon"><use href="#i-disk"/></svg>Save details</button>
+      </form>
+    </div></div>
+  </div>
+  <div class="col-lg-6">
+    <div class="card ticks mb-4"><div class="card-body">
+      <h2><svg class="icon"><use href="#i-key"/></svg>Change password</h2>
+      <form method="post" action="/account/password" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="mb-3"><label class="form-label" for="current_password">Current password</label>
+          <input class="form-control {{ 'is-invalid' if errors.current_password }}" id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+          {% if errors.current_password %}<div class="invalid-feedback">{{ errors.current_password }}</div>{% endif %}</div>
+        <div class="mb-3"><label class="form-label" for="new_password">New password (at least 12 characters)</label>
+          <input class="form-control {{ 'is-invalid' if errors.new_password }}" id="new_password" name="new_password" type="password" minlength="12" autocomplete="new-password" required>
+          {% if errors.new_password %}<div class="invalid-feedback">{{ errors.new_password }}</div>{% endif %}</div>
+        <div class="mb-3"><label class="form-label" for="confirm_password">New password again</label>
+          <input class="form-control {{ 'is-invalid' if errors.confirm_password }}" id="confirm_password" name="confirm_password" type="password" minlength="12" autocomplete="new-password" required>
+          {% if errors.confirm_password %}<div class="invalid-feedback">{{ errors.confirm_password }}</div>{% endif %}</div>
+        <p class="small text-secondary">Changing it signs you out on every other device.</p>
+        <button class="btn btn-primary" type="submit"><svg class="icon"><use href="#i-key"/></svg>Change password</button>
+      </form>
+    </div></div>
+  </div>
+</div>
+<div class="card ticks mb-4" id="two-step"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-lock"/></svg>Two-step sign-in</h2>
+  {% if errors.two_step_check %}<div class="alert alert-danger" role="alert">{{ errors.two_step_check }}</div>{% endif %}
+  {% if new_codes %}
+    <div class="alert alert-warning" role="status"><strong>Save these recovery codes now.</strong> They are shown only this once. Each one signs you in once if you lose your phone. Print them or keep them in a safe place.</div>
+    <ul class="recovery-list" aria-label="Recovery codes">{% for c in new_codes %}<li>{{ c }}</li>{% endfor %}</ul>
+    <div class="d-flex flex-wrap gap-2 mb-3 no-print">
+      <textarea id="recovery-text" class="visually-hidden" readonly aria-hidden="true" tabindex="-1">{{ new_codes | join('&#10;' | safe) }}</textarea>
+      <button class="btn btn-outline-primary" type="button" data-copy="#recovery-text"><svg class="icon"><use href="#i-doc"/></svg><span class="copy-label">Copy codes</span></button>
+      <button class="btn btn-outline-primary" type="button" data-print><svg class="icon"><use href="#i-download"/></svg>Print codes</button>
+    </div>
+  {% endif %}
+  {% if two_step.enabled %}
+    <p class="mb-2"><span class="pill pill-active">On</span> Since {{ two_step.enabled_at | dt(current_user.timezone, false) }}. After your password, sign-in asks for the 6-digit code from your authenticator app.</p>
+    <p class="small text-secondary">{{ two_step.codes_left }} recovery code(s) left.</p>
+    <div class="row g-3">
+      <div class="col-md-6">
+        <form method="post" action="/account/two-step/recovery-codes" novalidate>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label class="form-label" for="codes_password">Password, to make new recovery codes</label>
+          <input class="form-control mb-2" id="codes_password" name="password" type="password" autocomplete="current-password" required>
+          <button class="btn btn-outline-primary" type="submit"><svg class="icon"><use href="#i-key"/></svg>Make new recovery codes</button>
+        </form>
+      </div>
+      <div class="col-md-6">
+        <form method="post" action="/account/two-step/off" novalidate data-confirm="Turn off two-step sign-in? Your account will be protected by the password only.">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label class="form-label" for="off_password">Password, to turn it off</label>
+          <input class="form-control mb-2" id="off_password" name="password" type="password" autocomplete="current-password" required>
+          <button class="btn btn-outline-danger" type="submit"><svg class="icon"><use href="#i-x"/></svg>Turn off two-step sign-in</button>
+        </form>
+      </div>
+    </div>
+  {% elif two_step.pending %}
+    <ol class="setup-steps">
+      <li>Install an authenticator app on your phone: Google Authenticator, Microsoft Authenticator or 2FAS (all free).</li>
+      <li>In the app, add an account and scan this QR code. No camera? Choose "enter a setup key" and type the key below.</li>
+      <li>Type the 6-digit code the app shows, then press Turn on.</li>
+    </ol>
+    <div class="d-flex flex-wrap gap-4 align-items-start mb-3">
+      <div class="qr-box">{{ two_step.qr | safe }}</div>
+      <div>
+        <p class="mb-1 small text-secondary">Setup key</p>
+        <p class="secret-key mb-0">{{ two_step.key }}</p>
+      </div>
+    </div>
+    <form method="post" action="/account/two-step/confirm" class="mb-2" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="form-label" for="totp_code">Code from the app</label>
+      <div class="d-flex flex-wrap gap-2">
+        <input class="form-control code-input w-auto {{ 'is-invalid' if errors.two_step_code }}" id="totp_code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required>
+        <button class="btn btn-primary" type="submit"><svg class="icon"><use href="#i-lock"/></svg>Turn on</button>
+      </div>
+      {% if errors.two_step_code %}<div class="invalid-feedback d-block">{{ errors.two_step_code }}</div>{% endif %}
+    </form>
+    <form method="post" action="/account/two-step/cancel">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn btn-link px-0" type="submit"><svg class="icon"><use href="#i-x"/></svg>Cancel set-up</button>
+    </form>
+  {% else %}
+    <p><span class="pill pill-partial">Off</span> Protect your account even if someone learns your password: after the password, sign-in also asks for a 6-digit code from an app on your phone.</p>
+    <form method="post" action="/account/two-step/start" class="row g-2 align-items-end" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="col-sm-7"><label class="form-label" for="start_password">Your password, to start</label>
+        <input class="form-control" id="start_password" name="password" type="password" autocomplete="current-password" required></div>
+      <div class="col-sm-5"><button class="btn btn-primary w-100" type="submit"><svg class="icon"><use href="#i-lock"/></svg>Set up two-step sign-in</button></div>
+    </form>
+  {% endif %}
+</div></div>
+<div class="card ticks"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-screen"/></svg>Where you are signed in</h2>
+  <div class="table-responsive"><table class="table align-middle">
+    <thead><tr><th scope="col">Device</th><th scope="col">IP address</th><th scope="col">Signed in</th><th scope="col">Last active</th></tr></thead>
+    <tbody>
+    {% for d in devices %}
+      <tr>
+        <td>{{ d.name }}{% if d.current %} <span class="pill pill-active">This device</span>{% endif %}</td>
+        <td class="text-secondary">{{ d.ip or "unknown" }}</td>
+        <td>{{ d.created | dt(current_user.timezone, false) }}</td>
+        <td>{{ d.last_seen | dt(current_user.timezone, false) }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% if devices | length > 1 %}
+  <form method="post" action="/account/sign-out-others" data-confirm="Sign out on every other device?">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn btn-outline-danger" type="submit"><svg class="icon"><use href="#i-out"/></svg>Sign out other devices</button>
+  </form>
+  {% else %}<p class="small text-secondary mb-0">You are signed in on this device only.</p>{% endif %}
+</div></div>
+{% endblock %}
+{% block scripts %}{% if new_codes %}<script src="{{ static('js/print.js') }}"></script>{% endif %}{% endblock %}

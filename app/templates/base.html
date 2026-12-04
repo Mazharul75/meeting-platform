@@ -44,6 +44,12 @@
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 011 1v9a1 1 0 01-1 1H9l-4 4v-4H4a1 1 0 01-1-1V6a1 1 0 011-1z"/></symbol>
     <symbol id="i-hand" viewBox="0 0 24 24"><path d="M9 11V5a1.5 1.5 0 013 0v5M12 10.5V4a1.5 1.5 0 013 0v6.5M15 10.5V6a1.5 1.5 0 013 0v7M6 12l.5 4c.4 3 2.8 5 6 5h1.5c3 0 5-2 5-5v-4a1.5 1.5 0 00-3 0"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M9 11l3-3 3 3M12 8v5"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0112 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M10 19a2 2 0 004 0"/></symbol>
+    <symbol id="i-poll" viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-7"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/></symbol>
+    <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01"/></symbol>
+    <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 20v-3M9 20v-7M14 20V9M19 20V4"/></symbol>
     <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 2h9l5 5v13a2 2 0 01-2 2H6a2 2 0 01-2-2V4a2 2 0 012-2z"/><path d="M14 2v5h5M8 12h8M8 16h8M8 8h3"/></symbol>
   </svg>
 
@@ -57,12 +63,16 @@
       <nav class="topnav-links" aria-label="Main">
         <a href="/" class="{{ 'active' if nav == 'home' }}"><svg class="icon"><use href="#i-dashboard"/></svg>Dashboard</a>
         <a href="/meetings" class="{{ 'active' if nav == 'meetings' }}"><svg class="icon"><use href="#i-cal"/></svg>Meetings</a>
+        <a href="/calendar" class="{{ 'active' if nav == 'calendar' }}"><svg class="icon"><use href="#i-cal"/></svg>Calendar</a>
         <a href="/recordings" class="{{ 'active' if nav == 'recordings' }}"><svg class="icon"><use href="#i-video"/></svg>Recordings</a>
         {% if current_user.role == 'admin' %}<a href="/admin/users" class="{{ 'active' if nav == 'users' }}"><svg class="icon"><use href="#i-shield"/></svg>Admin</a>{% endif %}
       </nav>
       <div class="topnav-user">
-        <span class="avatar" aria-hidden="true">{{ current_user.display_name[:2] | upper }}</span>
-        <span class="me-name">{{ current_user.display_name }}</span>
+        <a href="/notifications" class="notif-link {{ 'active' if nav == 'notifications' }}"><svg class="icon"><use href="#i-bell"/></svg>Notifications{% if unread_notifications %} <span class="notif-count">{{ unread_notifications }}</span>{% endif %}</a>
+        <a href="/account" class="me-link {{ 'active' if nav == 'account' }}" title="My account: name, password, email notifications">
+          <span class="avatar" aria-hidden="true">{{ current_user.display_name[:2] | upper }}</span>
+          <span class="me-name">{{ current_user.display_name }}</span><span class="visually-hidden"> - my account</span>
+        </a>
         <form method="post" action="/logout" class="m-0">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button class="btn btn-link-plain signout" type="submit" title="Sign out" aria-label="Sign out"><svg class="icon"><use href="#i-out"/></svg>Sign out</button>

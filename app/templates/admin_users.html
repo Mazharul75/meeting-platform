@@ -3,6 +3,7 @@
 {% block title %}Employee accounts{% endblock %}
 {% block content %}
 <div class="page-head"><h1><svg class="icon"><use href="#i-shield"/></svg>Employee accounts</h1></div>
+{% set admin_tab = "users" %}{% include "_admin_tabs.html" %}
 {% if errors.general %}<div class="alert alert-danger" role="alert">{{ errors.general }}</div>{% endif %}
 <div class="row g-4">
   <div class="col-lg-8">
@@ -16,7 +17,8 @@
             <td class="text-break text-secondary">{{ u.email }}</td>
             <td>{% if u.role == 'admin' %}<span class="pill pill-admin">Admin</span>{% else %}<span class="text-secondary">Member</span>{% endif %}</td>
             <td>{% if u.is_active %}<span class="pill pill-active">Active</span>{% else %}<span class="pill pill-deactivated">Deactivated</span>{% endif %}
-                {% if u.locked_until and u.locked_until > now_utc %}<span class="badge text-bg-warning ms-1"><svg class="icon icon-xs"><use href="#i-key"/></svg>Locked</span>{% endif %}</td>
+                {% if u.locked_until and u.locked_until > now_utc %}<span class="badge text-bg-warning ms-1"><svg class="icon icon-xs"><use href="#i-key"/></svg>Locked</span>{% endif %}
+                {% if u.totp_enabled_at %}<span class="pill pill-active ms-1"><svg class="icon icon-xs"><use href="#i-lock"/></svg>Two-step on</span>{% endif %}</td>
             <td class="text-end">
               <form method="post" action="/admin/users/{{ u.id }}/{{ 'deactivate' if u.is_active else 'activate' }}" class="d-inline" {% if u.is_active %}data-confirm="Deactivate {{ u.display_name }}? They will be signed out and unable to log in."{% endif %}>
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -31,6 +33,12 @@
                   <button class="btn btn-sm btn-primary" type="submit">Set password</button>
                 </form>
               </details>
+              {% if u.totp_enabled_at %}
+              <form method="post" action="/admin/users/{{ u.id }}/two-step-off" class="d-inline" data-confirm="Turn off two-step sign-in for {{ u.display_name }}? Do this only after checking it is really them (for example by phone) and that they lost their phone and recovery codes.">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn btn-sm btn-outline-secondary ms-1" type="submit"><svg class="icon"><use href="#i-lock"/></svg>Turn off two-step</button>
+              </form>
+              {% endif %}
             </td>
           </tr>
         {% endfor %}

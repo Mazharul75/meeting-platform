@@ -4,6 +4,8 @@
 // list (with host mute), and screen sharing.
 import { buildComposite } from "/static/js/composite.js";
 import { Recorder, createApi, createStore, findUnfinished, recoverRecording } from "/static/js/recorder.js";
+import { FLUSH_MS, SpeakerTracker, sendTurns } from "/static/js/speakers.js";
+import { bindShortcuts, joinErrorMessage, qualityChip, qualityStatus, reactionFor, setupCollab, startAttendance, waitForAdmission } from "/static/js/room_collab.js";
 
 const LK = window.LivekitClient;
 const $ = (id) => document.getElementById(id);
@@ -26,7 +28,12 @@ async function fetchJson(url, opts = {}) {
   } catch (_) {
     /* no body */
   }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data?.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -52,6 +59,12 @@ class RoomController {
     this.sharingScreen = false;
     this.onChatMessage = null;
     this.onParticipantsChanged = null;
+    this.onReaction = null;
+    this.onPollChanged = null;
+    this.onLockChanged = null;
+    this.quality = new Map(); // identity -> LiveKit connection quality
+    this.identity = null;
+    this.admissionKey = null;
   }
 
   setStatus(text) {
@@ -59,7 +72,10 @@ class RoomController {
   }
 
   async connect() {
-    const { url, token, e2ee_key: key, identity, display_name: name } = await fetchJson(this.tokenUrl);
+    const headers = { "Content-Type": "application/json", Accept: "application/json", "X-CSRF-Token": csrfToken() };
+    if (this.admissionKey) headers["X-Admission-Key"] = this.admissionKey;
+    const { url, token, e2ee_key: key, identity, display_name: name } = await fetchJson(this.tokenUrl, { headers });
+    this.identity = identity;
     this.names.set(identity, name);
     const keyProvider = new LK.ExternalE2EEKeyProvider();
     await keyProvider.setKey(key);
@@ -104,10 +120,23 @@ class RoomController {
     this.room.on(RoomEvent.TrackMuted, (pub, p) => this.updateChips(p));
     this.room.on(RoomEvent.TrackUnmuted, (pub, p) => this.updateChips(p));
     this.room.on(RoomEvent.DataReceived, (payload, participant) => this.handleData(payload, participant));
+    // While this browser records, note who speaks when, for speaker names in the transcript.
+    this.room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => this.speakers?.update(speakers.map((p) => p.identity)));
     this.room.on(RoomEvent.Reconnecting, () => this.setStatus("Reconnecting..."));
     this.room.on(RoomEvent.Reconnected, () => this.setStatus("Connected"));
+    this.room.on(RoomEvent.ConnectionQualityChanged, (quality, p) => {
+      this.quality.set(p.identity, quality);
+      this.updateChips(p);
+      if (p === this.room.localParticipant && (quality === "poor" || quality === "lost")) this.setStatus(qualityStatus(quality));
+      else if (p === this.room.localParticipant) this.setStatus("Connected");
+    });
     this.room.on(RoomEvent.Disconnected, (reason) => {
-      this.setStatus(reason === LK.DisconnectReason.SERVER_SHUTDOWN ? "The meeting was ended" : "Disconnected");
+      const why = {
+        [LK.DisconnectReason?.SERVER_SHUTDOWN]: "The meeting was ended",
+        [LK.DisconnectReason?.PARTICIPANT_REMOVED]: "The host removed you from this meeting",
+        [LK.DisconnectReason?.ROOM_DELETED]: "The meeting was ended",
+      };
+      this.setStatus(why[reason] || "Disconnected");
       $("tiles")?.replaceChildren();
       if (window.__roomTest) window.__roomTest.disconnected = true;
     });
@@ -161,6 +190,7 @@ class RoomController {
       if (!participant.isMicrophoneEnabled) bits.push("Mic off");
       if (!participant.isCameraEnabled) bits.push("Cam off");
       if (this.raisedHands.has(participant.identity)) bits.push("✋ Hand up");
+      const q = qualityChip(this.quality.get(participant.identity));
       chips.replaceChildren(
         ...bits.map((text) => {
           const span = document.createElement("span");
@@ -168,6 +198,7 @@ class RoomController {
           span.textContent = text;
           return span;
         }),
+        ...(q ? [Object.assign(document.createElement("span"), { className: `chip ${q.cls}`, textContent: q.text })] : []),
       );
     }
     this.onParticipantsChanged?.();
@@ -266,7 +297,12 @@ class RoomController {
   // ---- data channel: chat + raise hand ---------------------------------------------------
 
   sendData(message) {
-    this.room?.localParticipant.publishData(DATA_ENCODER.encode(JSON.stringify(message)), { reliable: true });
+    if (this.room?.state !== "connected") return; // nothing to send to yet
+    try {
+      Promise.resolve(this.room.localParticipant.publishData(DATA_ENCODER.encode(JSON.stringify(message)), { reliable: true })).catch(() => {});
+    } catch (_) {
+      /* a dropped reaction or poll nudge is harmless */
+    }
   }
 
   handleData(payload, participant) {
@@ -284,6 +320,12 @@ class RoomController {
       if (message.raised) this.raisedHands.add(participant.identity);
       else this.raisedHands.delete(participant.identity);
       this.updateChips(participant);
+    } else if (message.type === "reaction" && reactionFor(message.key)) {
+      this.onReaction?.({ name: this.names.get(participant.identity) || "Someone", key: message.key });
+    } else if (message.type === "poll") {
+      this.onPollChanged?.();
+    } else if (message.type === "locked") {
+      this.onLockChanged?.(Boolean(message.locked));
     }
   }
 
@@ -310,6 +352,11 @@ class RoomController {
    *  the muted person has to unmute themselves, same as Zoom. */
   async muteParticipant(identity) {
     await fetchJson(`${this.muteUrlBase}/${identity}/mute`);
+  }
+
+  /** Host-only: takes someone out of the call (a guest cannot come back with the same key). */
+  async removeParticipant(identity) {
+    await fetchJson(`${this.muteUrlBase}/${identity}/remove`);
   }
 
   participantList() {
@@ -352,6 +399,14 @@ class RoomController {
     window.addEventListener("beforeunload", this.blockUnload);
     await this.recorder.start(consent);
     this.recording = true;
+    this.speakers = new SpeakerTracker({ now: () => performance.now(), nameOf: (id) => this.names.get(id) || "" });
+    this.speakersTimer = setInterval(() => this.sendSpeakers(false), FLUSH_MS);
+  }
+
+  sendSpeakers(final) {
+    if (!this.speakers || !this.recorder?.rid) return Promise.resolve(false);
+    const turns = final ? this.speakers.finish() : this.speakers.snapshot();
+    return sendTurns(this.recorder.rid, turns, csrfToken());
   }
 
   onRecorderStatus(s) {
@@ -367,6 +422,9 @@ class RoomController {
   async stopRecording() {
     if (!this.recorder) return;
     this.setStatus("Saving the recording - keep this tab open…");
+    clearInterval(this.speakersTimer);
+    await this.sendSpeakers(true);
+    this.speakers = null;
     try {
       await this.recorder.stop();
     } finally {
@@ -409,7 +467,9 @@ function renderParticipantPanel(controller) {
       if (!participant.isMicrophoneEnabled) bits.push("mic off");
       if (!participant.isCameraEnabled) bits.push("camera off");
       const hand = controller.raisedHands.has(identity) ? " · ✋" : "";
-      label.textContent = `${name}${isLocal ? "" : ""}${bits.length ? " (" + bits.join(", ") + ")" : ""}${hand}`;
+      const q = qualityChip(controller.quality.get(identity));
+      if (q) bits.push(q.text.toLowerCase());
+      label.textContent = `${name}${bits.length ? " (" + bits.join(", ") + ")" : ""}${hand}`;
       li.appendChild(label);
       if (controller.isHost && !isLocal) {
         const btn = document.createElement("button");
@@ -425,7 +485,24 @@ function renderParticipantPanel(controller) {
             btn.disabled = false;
           }
         });
-        li.appendChild(btn);
+        const actions = document.createElement("span");
+        actions.className = "d-flex gap-1";
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "btn btn-sm btn-outline-danger";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", async () => {
+          if (!window.confirm(`Remove ${name} from the meeting?`)) return;
+          remove.disabled = true;
+          try {
+            await controller.removeParticipant(identity);
+          } catch (err) {
+            controller.setStatus("Could not remove: " + err.message);
+            remove.disabled = false;
+          }
+        });
+        actions.append(btn, remove);
+        li.appendChild(actions);
       }
       return li;
     }),
@@ -447,13 +524,13 @@ function appendChatMessage({ name, text, mine }) {
   }
 }
 
-const PANEL_IDS = ["participants-panel", "chat-panel"];
+const PANEL_IDS = ["participants-panel", "chat-panel", "reactions-panel", "agenda-panel", "notes-panel", "polls-panel", "shortcuts-panel"];
 
 function closePanel(id) {
   $(id)?.classList.add("d-none");
 }
 
-function togglePanel(id, otherIds) {
+function togglePanel(id, otherIds = PANEL_IDS.filter((p) => p !== id)) {
   const panel = $(id);
   if (!panel) return;
   const hidden = panel.classList.toggle("d-none");
@@ -492,8 +569,20 @@ function bindControls(controller) {
       btn.disabled = false;
     }
   });
-  $("btn-participants")?.addEventListener("click", () => togglePanel("participants-panel", ["chat-panel"]));
-  $("btn-chat")?.addEventListener("click", () => togglePanel("chat-panel", ["participants-panel"]));
+  $("btn-participants")?.addEventListener("click", () => togglePanel("participants-panel"));
+  $("btn-chat")?.addEventListener("click", () => togglePanel("chat-panel"));
+  $("btn-react")?.addEventListener("click", () => togglePanel("reactions-panel"));
+  $("btn-shortcuts")?.addEventListener("click", () => togglePanel("shortcuts-panel"));
+  bindShortcuts({
+    mic: () => $("btn-mic")?.click(),
+    camera: () => $("btn-cam")?.click(),
+    hand: () => $("btn-hand")?.click(),
+    share: () => $("btn-share")?.click(),
+    chat: () => togglePanel("chat-panel"),
+    participants: () => togglePanel("participants-panel"),
+    reactions: () => togglePanel("reactions-panel"),
+    shortcuts: () => togglePanel("shortcuts-panel"),
+  });
   document.querySelectorAll("[data-close-panel]").forEach((btn) => {
     btn.addEventListener("click", () => closePanel(btn.dataset.closePanel));
   });
@@ -515,6 +604,7 @@ function bindControls(controller) {
     if (controller.recording) $("btn-leave").querySelector(".lbl")?.replaceChildren("Saving…");
     try {
       await controller.leave();
+      await controller.leaveAttendance?.(true);
       window.location.href = "/";
     } catch (err) {
       controller.setStatus("Could not leave cleanly: " + err.message + " - try again.");
@@ -594,12 +684,23 @@ async function init() {
   });
   window.__roomTest = controller;
   bindControls(controller);
-  try {
-    await controller.connect();
-  } catch (err) {
-    controller.setStatus("Could not join: " + err.message);
-    return;
+  setupCollab(cfg, controller, { togglePanel }); // host tools, agenda and polls work while video connects
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (cfg.knockUrl && !controller.admissionKey) controller.admissionKey = await waitForAdmission(cfg.knockUrl);
+      await controller.connect();
+      break;
+    } catch (err) {
+      // The host switched the waiting room on after we knocked: knock again (a few times at most).
+      if (err?.data?.error === "waiting" && cfg.knockUrl && attempt < 3) {
+        controller.admissionKey = null;
+        continue;
+      }
+      controller.setStatus(joinErrorMessage(err));
+      return;
+    }
   }
+  startAttendance(cfg, controller);
   controller.recoverLeftoverRecording();
 }
 

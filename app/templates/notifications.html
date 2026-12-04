@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% set nav = "notifications" %}
+{% block title %}Notifications{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1><svg class="icon"><use href="#i-bell"/></svg>Notifications</h1>
+</div>
+{% if items %}
+<div class="card ticks"><ul class="list-group list-group-flush">
+  {% for n in items %}
+  <li class="list-group-item d-flex justify-content-between align-items-start gap-3 {{ 'notification-unread' if n.id in unread }}">
+    <div>
+      <a href="{{ n.link }}">{{ n.text }}</a>
+      <div class="small text-secondary">{{ n.created_at | dt(current_user.timezone, false) }}</div>
+    </div>
+    {% if n.id in unread %}<span class="pill pill-live flex-shrink-0">New</span>{% endif %}
+  </li>
+  {% endfor %}
+</ul></div>
+{% else %}
+<div class="empty-state card ticks card-body">
+  <svg class="icon icon-lg"><use href="#i-bell"/></svg>
+  <p class="mb-0">No notifications yet. Invitations, cancellations and finished transcripts appear here.</p>
+</div>
+{% endif %}
+{% endblock %}

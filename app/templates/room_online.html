@@ -10,6 +10,7 @@
       <strong>{{ meeting.title }}</strong>
       <span class="text-secondary">· Started by {{ meeting.host.display_name }}</span>
       <span id="room-status" class="text-secondary d-block d-sm-inline" aria-live="polite">Connecting…</span>
+      <span id="room-locked" class="pill pill-deactivated room-locked-pill {{ '' if meeting.locked else 'd-none' }}"><svg class="icon"><use href="#i-lock"/></svg>Locked</span>
     </div>
     <span id="room-count" class="text-secondary"><svg class="icon"><use href="#i-users"/></svg>1 in the meeting</span>
   </header>
@@ -28,8 +29,102 @@
       <strong>Participants (<span id="participant-count">1</span>)</strong>
       <button type="button" class="room-panel-close" data-close-panel="participants-panel" aria-label="Close participants panel"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
+    {% if is_host %}
+    <div class="room-waiting">
+      <button id="btn-lock" type="button" class="btn btn-sm btn-light mb-2"><svg class="icon"><use href="#i-lock"/></svg><span class="lbl">{{ 'Unlock meeting' if meeting.locked else 'Lock meeting' }}</span></button>
+      <div id="waiting-list" aria-live="polite"></div>
+    </div>
+    {% endif %}
     <ul id="participant-list" class="list-group room-participant-list"></ul>
+    <div class="px-3 py-2"><button id="btn-shortcuts" type="button" class="btn btn-sm btn-link text-light p-0">Keyboard shortcuts (?)</button></div>
   </aside>
+
+  <aside id="reactions-panel" class="room-side-panel d-none" aria-label="Reactions">
+    <div class="room-side-panel-head">
+      <strong>React</strong>
+      <button type="button" class="room-panel-close" data-close-panel="reactions-panel" aria-label="Close reactions panel"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="reaction-menu" class="room-reaction-menu"></div>
+    <p class="small px-3 opacity-75">Everyone sees your reaction for a few seconds. It is not recorded.</p>
+  </aside>
+
+  {% if is_staff %}
+  <aside id="agenda-panel" class="room-side-panel d-none" aria-label="Agenda">
+    <div class="room-side-panel-head">
+      <strong>Agenda</strong>
+      <button type="button" class="room-panel-close" data-close-panel="agenda-panel" aria-label="Close agenda panel"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="room-panel-body"><div id="agenda-list"><p class="small opacity-75">Loading…</p></div></div>
+  </aside>
+
+  <aside id="notes-panel" class="room-side-panel d-none" aria-label="Shared notes">
+    <div class="room-side-panel-head">
+      <strong>Shared notes</strong>
+      <button type="button" class="room-panel-close" data-close-panel="notes-panel" aria-label="Close notes panel"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="room-panel-body notes-editor" data-notes-url="/api/meetings/{{ meeting.id }}/notes" data-notes-version="{{ meeting.notes_updated_at.isoformat() if meeting.notes_updated_at else '' }}">
+      <label class="visually-hidden" for="notes-text">Shared notes</label>
+      <textarea id="notes-text" class="form-control notes-text" maxlength="20000" placeholder="Decisions, action items, links…">{{ meeting.notes }}</textarea>
+      <div class="notes-status small mt-2 opacity-75" aria-live="polite">Saved automatically. Kept on the meeting page afterwards.</div>
+      <div class="notes-conflict d-none small mt-2">
+        <div>Someone else saved newer notes.</div>
+        <button type="button" class="btn btn-sm btn-light notes-load-theirs">Load their version</button>
+        <button type="button" class="btn btn-sm btn-primary notes-keep-mine">Keep mine</button>
+      </div>
+    </div>
+  </aside>
+
+  <aside id="polls-panel" class="room-side-panel d-none" aria-label="Polls">
+    <div class="room-side-panel-head">
+      <strong>Polls</strong>
+      <button type="button" class="room-panel-close" data-close-panel="polls-panel" aria-label="Close polls panel"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="room-panel-body">
+      {% if can_edit %}
+      <form id="poll-form" class="mb-3" data-no-guard>
+        <label class="form-label small mb-1" for="poll-question">Question</label>
+        <input id="poll-question" class="form-control form-control-sm mb-2" maxlength="300" required>
+        <label class="form-label small mb-1" for="poll-options">Answers (one per line, 2 to 6)</label>
+        <textarea id="poll-options" class="form-control form-control-sm mb-2" rows="3" required></textarea>
+        <div id="poll-error" class="small text-warning mb-2 d-none" role="alert"></div>
+        <button type="submit" class="btn btn-sm btn-primary"><svg class="icon"><use href="#i-poll"/></svg>Start poll</button>
+      </form>
+      {% endif %}
+      <div id="poll-list"><p class="small opacity-75">No polls yet.</p></div>
+    </div>
+  </aside>
+  {% endif %}
+
+  <aside id="shortcuts-panel" class="room-side-panel d-none" aria-label="Keyboard shortcuts">
+    <div class="room-side-panel-head">
+      <strong>Keyboard shortcuts</strong>
+      <button type="button" class="room-panel-close" data-close-panel="shortcuts-panel" aria-label="Close shortcuts panel"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="room-panel-body">
+      <dl class="room-shortcuts">
+        <dt>Alt + M</dt><dd>Mute / unmute microphone</dd>
+        <dt>Alt + V</dt><dd>Camera on / off</dd>
+        <dt>Alt + H</dt><dd>Raise / lower hand</dd>
+        <dt>Alt + S</dt><dd>Share screen</dd>
+        <dt>Alt + C</dt><dd>Open chat</dd>
+        <dt>Alt + P</dt><dd>Open participants</dd>
+        <dt>Alt + R</dt><dd>Open reactions</dd>
+        <dt>?</dt><dd>Show this list</dd>
+        <dt>Esc</dt><dd>Close side panels</dd>
+      </dl>
+    </div>
+  </aside>
+
+  <div id="reactions-stream" class="room-reactions" aria-live="polite"></div>
+
+  <div id="waiting-overlay" class="room-overlay d-none" role="dialog" aria-modal="true" aria-labelledby="waiting-title">
+    <div class="room-overlay-card">
+      <svg class="icon icon-lg"><use href="#i-clock"/></svg>
+      <h2 id="waiting-title" class="h4 mt-2">Waiting for the host</h2>
+      <p id="waiting-text" class="mb-3">The host will let you in soon. Please keep this page open.</p>
+      <a class="btn btn-outline-secondary" href="/"><svg class="icon"><use href="#i-back"/></svg>Leave</a>
+    </div>
+  </div>
 
   <aside id="chat-panel" class="room-side-panel d-none" aria-label="Meeting chat">
     <div class="room-side-panel-head">
@@ -58,9 +153,25 @@
     <button id="btn-share" class="icon-btn" type="button">
       <svg class="icon"><use href="#i-screen"/></svg><span class="lbl">Share screen</span>
     </button>
-    <button id="btn-participants" class="icon-btn" type="button">
-      <svg class="icon"><use href="#i-users"/></svg><span class="lbl">Participants</span>
+    <button id="btn-react" class="icon-btn" type="button">
+      <svg class="icon"><use href="#i-smile"/></svg><span class="lbl">React</span>
     </button>
+    <button id="btn-participants" class="icon-btn room-chat-btn" type="button">
+      <svg class="icon"><use href="#i-users"/></svg><span class="lbl">Participants</span>
+      <span id="waiting-badge" class="room-chat-badge d-none" aria-hidden="true"></span>
+    </button>
+    {% if is_staff %}
+    <button id="btn-agenda" class="icon-btn" type="button">
+      <svg class="icon"><use href="#i-list"/></svg><span class="lbl">Agenda</span>
+    </button>
+    <button id="btn-notes" class="icon-btn" type="button">
+      <svg class="icon"><use href="#i-doc"/></svg><span class="lbl">Notes</span>
+    </button>
+    <button id="btn-polls" class="icon-btn room-chat-btn" type="button">
+      <svg class="icon"><use href="#i-poll"/></svg><span class="lbl">Polls</span>
+      <span id="poll-badge" class="room-chat-badge d-none" aria-hidden="true"></span>
+    </button>
+    {% endif %}
     <button id="btn-chat" class="icon-btn room-chat-btn" type="button">
       <svg class="icon"><use href="#i-chat"/></svg><span class="lbl">Chat</span>
       <span id="chat-badge" class="room-chat-badge d-none" aria-hidden="true"></span>
@@ -86,4 +197,5 @@
 {% block scripts %}
 <script src="{{ static('vendor/livekit-client.umd.js') }}"></script>
 <script type="module" src="{{ static('js/room.js') }}"></script>
+{% if is_staff %}<script type="module" src="{{ static('js/notes.js') }}"></script>{% endif %}
 {% endblock %}
