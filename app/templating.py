@@ -29,12 +29,15 @@ def static_url(path: str) -> str:
 FLASH = {
     "created": "Done - the account was created.",
     "pw_changed": "The password was changed and the user was signed out everywhere.",
+    "two_step_off": "Two-step sign-in was turned off for that account, and they were signed out everywhere.",
     "deactivated": "The account was deactivated.",
     "activated": "The account was activated.",
     "meeting_created": "Your meeting was scheduled.",
     "cancelled": "The meeting was cancelled.",
     "invited": "Staff were invited.",
     "revoked": "The guest link was revoked.",
+    "settings_saved": "Saved.",
+    "series_cancelled": "This meeting and the later meetings in its series were cancelled.",
 }
 
 
@@ -43,6 +46,7 @@ def _context(request: Request) -> dict[str, Any]:
         "flash": FLASH.get(request.query_params.get("ok", "")),
         "csrf_token": csrf.token_for_request(request),
         "current_user": getattr(request.state, "user", None),
+        "unread_notifications": getattr(request.state, "unread_notifications", 0),
         "app_env": get_settings().app_env,
     }
 
@@ -88,7 +92,22 @@ def recording_status(status: str) -> str:
     return _RECORDING_STATUS.get(status, status.capitalize())
 
 
+def fmt_time(value: datetime | None, tz_name: str = "UTC") -> str:
+    """Just the local time of day, e.g. "14:30"."""
+    return "" if value is None else to_local(value, tz_name).strftime("%H:%M")
+
+
+def fmt_clock(seconds: float | None) -> str:
+    """Seconds as a video-player time: m:ss, or h:mm:ss from one hour."""
+    total = max(0, int(seconds or 0))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
 templates.env.filters["dt"] = fmt_dt
+templates.env.filters["clock"] = fmt_clock
+templates.env.filters["time"] = fmt_time
 templates.env.filters["recording_status"] = recording_status
 templates.env.filters["duration"] = fmt_duration
 templates.env.filters["filesize"] = fmt_bytes

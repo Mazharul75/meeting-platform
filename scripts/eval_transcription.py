@@ -14,6 +14,7 @@ a few GB of free RAM: run this on a PC or a free Colab/Kaggle runtime, not on Re
 from __future__ import annotations
 
 import argparse
+import re
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -22,12 +23,33 @@ from pathlib import Path
 AUDIO_SUFFIXES = (".wav", ".webm", ".mp4", ".mp3", ".m4a", ".ogg", ".flac")
 
 
-def normalize(text: str) -> list[str]:
-    """Lower-cases, drops punctuation (incl. the Bangla danda) and splits into words."""
+# Spellings Bangla writers use interchangeably (dictionaries accept both): long/short i and u,
+# the two n letters, the nasal sign, and a word-final o-kar (ভালো/ভাল, হলো/হল, এসেছিলো/এসেছিল).
+_LENIENT = str.maketrans({"ী": "ি", "ূ": "ু", "ণ": "ন", "ঁ": None,
+                          "‌": None, "‍": None, "ঈ": "ই", "ঊ": "উ"})
+
+
+_SCRIPT_JOIN = re.compile(r"(?<=[a-z0-9])(?=[ঀ-৿])|(?<=[ঀ-৿])(?=[a-z0-9])")
+
+
+def normalize(text: str, lenient: bool = False) -> list[str]:
+    """Lower-cases, drops punctuation (incl. the Bangla danda) and splits into words. `lenient`
+    also treats accepted Bangla spelling variants as equal (for a second, fairer score)."""
     text = unicodedata.normalize("NFC", text).lower()
+    if lenient:  # "impressএর" and "impress-এর" are the same two words
+        text = _SCRIPT_JOIN.sub(" ", text)
     # Drop by Unicode category (punctuation/symbols), not by regex \w, which would also strip
     # Bangla vowel signs. The danda "।" is category Po, so it goes too.
-    return "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text).split()
+    words = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text).split()
+    if not lenient:
+        return words
+    out = []
+    for w in words:
+        w = w.translate(_LENIENT)
+        if len(w) > 2 and w.endswith("ো"):  # word-final o-kar
+            w = w[:-1]
+        out.append(w)
+    return out
 
 
 def _edit_distance(a: list[str], b: list[str]) -> int:
@@ -56,6 +78,7 @@ def char_error_rate(reference: str, hypothesis: str) -> float:
 
 @dataclass
 class Score:
+    lenient: bool = False
     word_edits: int = 0
     words: int = 0
     char_edits: int = 0
@@ -64,10 +87,12 @@ class Score:
     work_seconds: float = 0.0
 
     def add(self, reference: str, hypothesis: str) -> None:
-        ref_w, hyp_w = normalize(reference), normalize(hypothesis)
+        ref_w, hyp_w = normalize(reference, self.lenient), normalize(hypothesis, self.lenient)
         self.word_edits += _edit_distance(ref_w, hyp_w)
         self.words += len(ref_w)
-        ref_c, hyp_c = list(" ".join(ref_w)), list(" ".join(hyp_w))
+        # Lenient characters ignore spaces too: "কী বোর্ড" and "কিবোর্ড" are the same word.
+        sep = "" if self.lenient else " "
+        ref_c, hyp_c = list(sep.join(ref_w)), list(sep.join(hyp_w))
         self.char_edits += _edit_distance(ref_c, hyp_c)
         self.chars += len(ref_c)
 
@@ -115,10 +140,10 @@ def main() -> None:
 
     pairs = find_pairs(args.audio, args.reference)
     args.out.mkdir(parents=True, exist_ok=True)
-    print(f"{len(pairs)} file(s)\n{'model':<60}{'WER':>8}{'CER':>8}{'RTF':>8}")
+    print(f"{len(pairs)} file(s)\n{'model':<60}{'WER':>8}{'CER':>8}{'WER-L':>8}{'CER-L':>8}{'RTF':>8}")
     for name in args.models:
         model = WhisperModel(name, device="auto", compute_type="int8", cpu_threads=args.threads)
-        score = Score()
+        score, lenient = Score(), Score(lenient=True)  # lenient: accepted Bangla spelling variants
         lines = []
         for path, reference in pairs:
             started = time.monotonic()
@@ -134,10 +159,12 @@ def main() -> None:
             score.work_seconds += time.monotonic() - started
             score.audio_seconds += info.duration
             score.add(reference, hypothesis)
+            lenient.add(reference, hypothesis)
             lines.append(f"{path.name}\nREF: {reference.strip()}\nHYP: {hypothesis}\n")
         del model
         (args.out / f"{name.replace('/', '_')}.txt").write_text("\n".join(lines), encoding="utf-8")
-        print(f"{name:<60}{score.wer:>8.1%}{score.cer:>8.1%}{score.rtf:>8.2f}", flush=True)
+        print(f"{name:<60}{score.wer:>8.1%}{score.cer:>8.1%}{lenient.wer:>8.1%}{lenient.cer:>8.1%}{score.rtf:>8.2f}",
+              flush=True)
 
 
 if __name__ == "__main__":

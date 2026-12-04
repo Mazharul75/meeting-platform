@@ -137,3 +137,9 @@ def test_a_very_long_unbroken_word_is_handled_quickly():
     started = time.monotonic()
     extract_insights("ক" * 20_000 + " ভাই রিপোর্ট পাঠাতে হবে।")
     assert time.monotonic() - started < 2
+
+
+def test_a_repeated_sentence_is_listed_once():
+    text = "We decided to launch on Friday. Rahim will send the report by Monday. " * 2 + "We decided to launch on Friday!"
+    result = extract_insights(text)
+    assert len(result.decisions) == 1 and len(result.action_items) == 1

@@ -11,9 +11,10 @@
 param(
     [string]$AppUrl = "",
     [string]$Model = "IamSanjid/tugstugi_bengaliai-regional-asr_whisper-medium-ct2",
+    [string]$EnglishModel = "base",  # spots English sentences and writes them in English; "small" = more accurate
     [int]$Port = 7860,
     [int]$Threads = 0,
-    [int]$BeamSize = 1,     # 5 = slightly more accurate (18.8% vs 19.6% word errors), ~40% slower
+    [int]$BeamSize = 5,     # 1 = ~20-40% faster but slightly less accurate
     [int]$BatchSize = 4,    # 0 = one chunk at a time: slower, but uses less memory
     [string]$CacheDir = "", # where models are downloaded; empty = the user's default (on C:)
     [string]$TempDir = "",  # where uploaded parts wait; empty = the system temp folder
@@ -31,6 +32,7 @@ if (-not (Test-Path $tokenFile)) {
 }
 $env:WORKER_TOKEN = (Get-Content $tokenFile -Raw).Trim()
 $env:WHISPER_MODEL = $Model
+$env:WHISPER_ENGLISH_MODEL = $EnglishModel
 if ($CacheDir) { $env:HF_HOME = $CacheDir }
 if ($TempDir) { $env:WORKER_TMP = $TempDir }
 if ($Threads -le 0) { $Threads = [Math]::Max(1, [int][Math]::Floor([Environment]::ProcessorCount / 2)) }

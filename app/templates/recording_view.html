@@ -30,6 +30,7 @@
   <div class="ratio ratio-16x9 rounded overflow-hidden video-frame">
     <video id="player" controls playsinline preload="metadata" aria-label="Recording player"></video>
   </div>
+  {% if can_transcript %}<div id="player-caption" class="player-caption d-none" lang="bn"></div>{% endif %}
   <div id="player-status" class="small text-secondary mt-2" aria-live="polite"></div>
 </div></div>
 <div class="card ticks"><div class="card-body">
@@ -52,6 +53,12 @@
   <h2><svg class="icon"><use href="#i-doc"/></svg>Transcript</h2>
   <p class="text-secondary small">Free open-source speech recognition (no paid service). Please check important details against the recording.</p>
   <div id="transcript-controls" class="d-flex flex-wrap align-items-center gap-2{% if recording.transcript_status == 'ready' %} d-none{% endif %}">
+    <label for="transcript-language" class="small text-secondary mb-0">Spoken language</label>
+    <select id="transcript-language" class="form-select form-select-sm w-auto">
+      <option value="auto"{% if recording.transcript_language == 'auto' %} selected{% endif %}>Bangla, English or mixed (automatic)</option>
+      <option value="bn"{% if recording.transcript_language == 'bn' %} selected{% endif %}>Bangla only</option>
+      <option value="en"{% if recording.transcript_language == 'en' %} selected{% endif %}>English only</option>
+    </select>
     <button id="btn-generate-transcript" type="button" class="btn btn-primary btn-sm"{% if recording.transcript_status == 'processing' %} disabled{% endif %}><svg class="icon"><use href="#i-doc"/></svg>{% if recording.transcript_status == 'failed' %}Try again{% else %}Generate transcript{% endif %}</button>
     <span id="transcript-spinner" class="spinner-border spinner-border-sm text-secondary{% if recording.transcript_status != 'processing' %} d-none{% endif %}" aria-hidden="true"></span>
     <span id="transcript-status" class="small{% if recording.transcript_status == 'failed' %} text-danger{% else %} text-secondary{% endif %}" role="status">
@@ -60,13 +67,33 @@
     </span>
   </div>
   <div id="transcript-result" class="{% if recording.transcript_status != 'ready' %}d-none {% endif %}mt-2">
+    <div id="transcript-extras" class="d-flex flex-wrap align-items-center gap-2 mb-2 d-none">
+      <label class="visually-hidden" for="transcript-find">Find in transcript</label>
+      <span class="find-box"><svg class="icon"><use href="#i-search"/></svg><input id="transcript-find" type="search" class="form-control form-control-sm" placeholder="Find in transcript" autocomplete="off"></span>
+      <span id="transcript-find-count" class="small text-secondary" role="status"></span>
+      <div class="form-check form-switch mb-0 ms-auto">
+        <input class="form-check-input" type="checkbox" role="switch" id="captions-toggle" checked>
+        <label class="form-check-label small" for="captions-toggle">Captions under the video</label>
+      </div>
+    </div>
+    <p id="unsure-note" class="small text-secondary d-none"><span class="ts-flag">check</span> marks lines the speech model was unsure about - compare them with the recording.</p>
     <div id="transcript-lines" class="transcript-text d-none" lang="bn" tabindex="0" role="region" aria-label="Transcript with times"></div>
     <p id="transcript-text" class="transcript-text" lang="bn" tabindex="0" role="region" aria-label="Transcript">{{ recording.transcript_text if recording.transcript_status == 'ready' else '' }}</p>
-    <div class="d-flex flex-wrap gap-2">
+    <div id="edit-actions" class="d-flex flex-wrap align-items-center gap-2 mb-2 d-none">
+      <button id="btn-save-edit" type="button" class="btn btn-sm btn-primary"><svg class="icon"><use href="#i-doc"/></svg>Save changes</button>
+      <button id="btn-cancel-edit" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-x"/></svg>Cancel</button>
+      <span class="small text-secondary">Fix any line, then save. The original wording is kept with each changed line.</span>
+    </div>
+    <p id="edit-status" class="small text-secondary mb-2" role="status">{% if recording.transcript_edited_at %}Corrected by hand on {{ recording.transcript_edited_at | dt(current_user.timezone) }}.{% endif %}</p>
+    <div id="view-actions" class="d-flex flex-wrap gap-2">
       <button id="btn-expand-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-doc"/></svg><span class="lbl">Show full transcript</span></button>
       <button type="button" class="btn btn-sm btn-outline-secondary" data-copy="#transcript-text"><svg class="icon"><use href="#i-doc"/></svg><span class="copy-label">Copy transcript</span></button>
       <button id="btn-download-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download .txt</button>
-      <button id="btn-regenerate-transcript" type="button" class="btn btn-sm btn-outline-secondary" data-confirm-text="Make the transcript again? The current transcript and summary will be replaced."><svg class="icon"><use href="#i-doc"/></svg>Regenerate</button>
+      <button id="btn-download-srt" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Subtitles .srt</button>
+      <button id="btn-download-vtt" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Subtitles .vtt</button>
+      <button id="btn-script" type="button" class="btn btn-sm btn-outline-secondary d-none" aria-pressed="false"><svg class="icon"><use href="#i-globe"/></svg><span class="lbl">Show in Latin letters (Banglish)</span></button>
+      <button id="btn-edit-transcript" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-doc"/></svg>Edit transcript</button>
+      <button id="btn-regenerate-transcript" type="button" class="btn btn-sm btn-outline-secondary" data-confirm-text="Make the transcript again? The current transcript, any hand corrections and the summary will be replaced."><svg class="icon"><use href="#i-doc"/></svg>Regenerate</button>
     </div>
   </div>
 </div></div>
@@ -79,7 +106,13 @@
   <div id="summary-actions" class="d-flex flex-wrap gap-2 mt-2 d-none">
     <button type="button" class="btn btn-sm btn-outline-secondary" data-copy="#summary-text"><svg class="icon"><use href="#i-doc"/></svg><span class="copy-label">Copy summary</span></button>
     <button id="btn-download-summary" type="button" class="btn btn-sm btn-outline-secondary"><svg class="icon"><use href="#i-download"/></svg>Download summary .txt</button>
+    <a id="btn-minutes" class="btn btn-sm btn-outline-primary" href="/recordings/{{ recording.id }}/minutes"><svg class="icon"><use href="#i-list"/></svg>Meeting minutes (print / PDF)</a>
   </div>
+</div></div>
+<div class="card ticks mt-4 d-none" id="talk-time-card"><div class="card-body">
+  <h2><svg class="icon"><use href="#i-users"/></svg>Who spoke</h2>
+  <p class="text-secondary small">Talking time per person, from the meeting room's speaker detection while it was recorded.</p>
+  <ul id="talk-time" class="list-unstyled mb-0"></ul>
 </div></div>
 <script type="application/json" id="transcript-config">{{ transcript_config | tojson }}</script>
 {% endif %}

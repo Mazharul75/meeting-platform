@@ -2,7 +2,7 @@ import hashlib
 
 from sqlalchemy import select
 
-from app.models import AuditLog, Meeting, Recording, RecordingPart
+from app.models import AuditLog, Meeting, Notification, Recording, RecordingPart
 
 
 def H(c):
@@ -251,7 +251,7 @@ def _fake_local_model(monkeypatch, fn):
     `fn` returns the part's text, which becomes one timed line starting at 0 s."""
     from app.services import transcription
 
-    def wrapped(data, suffix):
+    def wrapped(data, suffix, language="auto", vocabulary=None):
         text = fn(data, suffix)
         return transcription.PartText(text=text, segments=[{"start": 0.0, "text": text}])
 
@@ -279,12 +279,14 @@ async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_
         "text": "hello from the fake model hello from the fake model",
         # each part's lines on the whole recording's timeline: part 2 starts after part 1's 3 s
         "segments": [
-            {"part": 1, "start": 0.0, "at": 0.0, "text": "hello from the fake model"},
-            {"part": 2, "start": 0.0, "at": 3.0, "text": "hello from the fake model"},
+            {"part": 1, "index": 0, "start": 0.0, "at": 0.0, "text": "hello from the fake model"},
+            {"part": 2, "index": 0, "start": 0.0, "at": 3.0, "text": "hello from the fake model"},
         ],
+        "edited": False,
         "error": None,
         "parts_done": 2,
         "parts_total": 2,
+        "language": "auto",
     }
     assert [d for d, _ in calls] == [b"a" * 100, b"b" * 100]  # one call per verified part, in order
 
@@ -295,6 +297,9 @@ async def test_transcript_is_free_host_and_admin_only(login_as, make_user, make_
     assert rec.transcript_status == "ready"
     actions = [a for (a,) in (await session.execute(select(AuditLog.action))).all()]
     assert "recording.transcript" in actions
+    # whoever asked for the transcript is told when it is ready (the bell in the top bar)
+    note = (await session.execute(select(Notification).where(Notification.kind == "transcript"))).scalar_one()
+    assert note.link == f"/recordings/{rid}" and "is ready" in note.text
 
 
 async def test_transcript_runs_off_the_event_loop(login_as, make_user, make_meeting, session, storage, monkeypatch):
@@ -414,7 +419,7 @@ async def test_lost_worker_job_resumes_by_itself(login_as, make_user, make_meeti
     async def healthy(url):
         return None
 
-    async def fake_part(data, suffix, worker_url="", key=""):
+    async def fake_part(data, suffix, worker_url="", key="", language="auto", vocabulary=None):
         sent.append((worker_url, key))
         return transcription.PartText("resumed")
 
@@ -575,3 +580,54 @@ def uuid_of(text):
     import uuid
 
     return uuid.UUID(text)
+
+
+
+async def test_spoken_language_is_kept_and_sent_with_every_part(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    from app.services import transcription
+
+    seen = []
+
+    def fake_model(data, suffix, language="auto", vocabulary=None):
+        seen.append(language)
+        return transcription.PartText("x", [{"start": 0.0, "text": "x"}])
+
+    monkeypatch.setattr(transcription, "_transcribe_local", fake_model)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    r = await hc.post(f"/recordings/{rid}/transcript", headers=H(hc), json={"language": "en"})
+    assert r.status_code == 202
+    done = await _wait_for_transcript(hc, rid)
+    assert done["language"] == "en" and seen == ["en", "en"]
+    bad = await hc.post(
+        f"/recordings/{rid}/transcript", headers={**H(hc), "Accept": "application/json"}, json={"language": "fr"}
+    )
+    assert bad.status_code == 422
+    # Pressed without a choice (older page): the stored language is used again.
+    seen.clear()
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc))
+    await _wait_for_transcript(hc, rid)
+    assert seen == ["en", "en"]
+
+
+async def test_changing_the_language_after_a_failure_starts_afresh(
+    login_as, make_user, make_meeting, session, storage, monkeypatch
+):
+    calls = []
+
+    def second_part_fails(data, suffix):
+        calls.append(data)
+        if data.startswith(b"b"):
+            raise RuntimeError("boom")
+        return "first"
+
+    _fake_local_model(monkeypatch, second_part_fails)
+    rid, hc, *_ = await _recording_with_two_parts(login_as, make_user, make_meeting, session, storage)
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc), json={"language": "bn"})
+    assert (await _wait_for_transcript(hc, rid))["status"] == "failed"
+    calls.clear()
+    _fake_local_model(monkeypatch, lambda d, s: calls.append(d) or "again")
+    await hc.post(f"/recordings/{rid}/transcript", headers=H(hc), json={"language": "auto"})
+    await _wait_for_transcript(hc, rid)
+    assert calls == [b"a" * 100, b"b" * 100]  # a different language: part 1 is not reused

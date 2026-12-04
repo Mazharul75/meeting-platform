@@ -5,7 +5,7 @@ import asyncio
 import logging
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -17,11 +17,12 @@ from app.clock import utcnow
 from app.config import get_settings
 from app.db import get_db, get_sessionmaker
 from app.deps import admin_user, current_user
-from app.models import Meeting, Recording, RecordingPart, User
+from app.models import AgendaItem, Attendance, Meeting, Recording, RecordingPart, User
 from app.security import permissions as perm
 from app.security import ratelimit
-from app.services import audit, insights, transcription, worker_registry
+from app.services import audit, collab, insights, notifications, transcription, vocabulary, worker_registry
 from app.services import meetings as meeting_svc
+from app.services import transcript_tools as tt
 from app.services.storage import EXT_BY_MIME, Storage, StorageError, get_storage, part_path
 from app.templating import fmt_dt, fmt_duration, templates
 
@@ -283,6 +284,29 @@ async def recording_note(
     return JSONResponse({"ok": True})
 
 
+class SpeakersBody(BaseModel):
+    turns: list[dict[str, Any]] = Field(default_factory=list, max_length=tt.MAX_SPEAKER_TURNS)
+
+
+@router.post("/api/recordings/{recording_id}/speakers", response_model=None)
+async def recording_speakers(
+    recording_id: uuid.UUID,
+    body: SpeakersBody,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """The recording browser sends who spoke when (LiveKit's active-speaker events), now and
+    then while recording and once at the end. Each call replaces the whole list. Only the
+    person who made the recording (or an admin) may send it."""
+    ratelimit.enforce(f"rec_speakers:{user.id}", 30, 60)
+    recording, _, _ = await perm.load_recording_for(db, user, recording_id, "record")
+    if recording.created_by != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only the person who made the recording can send this.")
+    recording.speaker_timeline = tt.clean_speaker_timeline(body.turns)
+    await db.commit()
+    return JSONResponse({"ok": True, "turns": len(recording.speaker_timeline)})
+
+
 # ------------------------------------------------------------------------------ library
 
 
@@ -426,6 +450,7 @@ async def recording_view(
                 ),
                 "recordingId": str(recording.id),
                 "status": recording.transcript_status,
+                "language": recording.transcript_language,
             },
             "player_config": {
                 "recordingId": str(recording.id),
@@ -510,8 +535,9 @@ def _claim(recording_id: uuid.UUID) -> object:
 
 
 def _launch(recording: Recording, actor_id: uuid.UUID, storage: Storage, owner: object) -> None:
+    language = recording.transcript_language or "auto"
     task = asyncio.create_task(
-        _run_transcript(recording.id, actor_id, storage, EXT_BY_MIME[recording.mime_type], owner)
+        _run_transcript(recording.id, actor_id, storage, EXT_BY_MIME[recording.mime_type], owner, language)
     )
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
@@ -540,7 +566,7 @@ async def _worker_url_or_offline() -> str:
 
 
 async def _run_transcript(
-    recording_id: uuid.UUID, actor_id: uuid.UUID, storage: Storage, ext: str, owner: object
+    recording_id: uuid.UUID, actor_id: uuid.UUID, storage: Storage, ext: str, owner: object, language: str = "auto"
 ) -> None:
     """Runs in the background, one part at a time. Each finished part's text is saved straight
     away, so if the job is cut short (Render sleeping or redeploying, the worker restarting)
@@ -551,13 +577,17 @@ async def _run_transcript(
     try:
         try:
             async with _job_slot:
+                async with get_sessionmaker()() as db:
+                    words = await vocabulary.load(db)
                 url = await _worker_url_or_offline()
                 if url:
                     await transcription.check_worker(url)
                 for part_id, path in await _pending_parts(recording_id):
                     url = await _worker_url_or_offline()  # the tunnel address may change mid-way
                     data = await storage.get_bytes(path)
-                    result = await transcription.transcribe_part(data, f".{ext}", url, key=str(part_id))
+                    result = await transcription.transcribe_part(
+                        data, f".{ext}", url, key=f"{part_id}:{language}", language=language, vocabulary=words
+                    )
                     del data
                     async with get_sessionmaker()() as db:
                         part = await db.get(RecordingPart, part_id)
@@ -587,6 +617,12 @@ async def _run_transcript(
                     await audit.log(
                         db, "recording.transcript", actor=actor_id, target_type="recording", target_id=recording.id
                     )
+                    meeting = await db.get(Meeting, recording.meeting_id)
+                    notifications.notify(
+                        db, [actor_id], "transcript",
+                        f"The transcript of \"{meeting.title if meeting else 'a meeting'}\" is ready.",
+                        f"/recordings/{recording.id}",
+                    )
                 else:
                     recording.transcript_status = "failed"
                     recording.transcript_error = error
@@ -597,17 +633,30 @@ async def _run_transcript(
             del _transcribing[recording_id]
 
 
-def timeline(parts: list[RecordingPart]) -> list[dict[str, Any]]:
+_LINE_EXTRAS = ("language", "confidence", "edited")
+
+
+def timeline(parts: list[RecordingPart], speakers: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Every timed line of the transcript, placed on the whole recording's timeline: `part` and
     `start` say where the player has to go, `at` is the time shown (seconds from the start of
-    the recording - parts play back to back)."""
+    the recording - parts play back to back), `index` is the line's place inside its part (used
+    to save a hand correction). `end_at`, `speaker`, `language`, `confidence` and `edited` are
+    there when known."""
     lines: list[dict[str, Any]] = []
     offset = 0.0
     for part in sorted((p for p in parts if p.status == "verified"), key=lambda p: p.part_number):
-        for seg in part.transcript_segments or []:
-            lines.append({"part": part.part_number, "start": seg["start"], "at": round(offset + seg["start"], 2),
-                          "text": seg["text"]})
+        for index, seg in enumerate(part.transcript_segments or []):
+            if not seg.get("text"):
+                continue  # a line cleared by hand
+            line: dict[str, Any] = {"part": part.part_number, "index": index, "start": seg["start"],
+                                    "at": round(offset + seg["start"], 2), "text": seg["text"]}
+            if isinstance(seg.get("end"), int | float):
+                line["end_at"] = round(offset + seg["end"], 2)
+            line.update({k: seg[k] for k in _LINE_EXTRAS if k in seg})
+            lines.append(line)
         offset += (part.duration_ms or 0) / 1000
+    if speakers:
+        tt.assign_speakers(lines, speakers)
     return lines
 
 
@@ -621,9 +670,14 @@ async def _parts_progress(db: AsyncSession, recording_id: uuid.UUID) -> tuple[in
     return sum(1 for t in texts if t is not None), len(texts)
 
 
+class TranscriptRequest(BaseModel):
+    language: Literal["auto", "bn", "en"] = "auto"
+
+
 @router.post("/recordings/{recording_id}/transcript", response_model=None)
 async def generate_transcript(
     recording_id: uuid.UUID,
+    body: TranscriptRequest | None = None,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
     storage: Storage = Depends(get_storage),
@@ -639,10 +693,15 @@ async def generate_transcript(
         return JSONResponse({"status": "processing"}, status_code=202)
     owner = _claim(recording.id)
     try:
-        if recording.transcript_status == "ready":
+        language_changed = body is not None and body.language != recording.transcript_language
+        if body is not None:
+            recording.transcript_language = body.language
+        if recording.transcript_status == "ready" or language_changed:
             for part in recording.parts:
                 part.transcript_text = None  # pressed again on a finished transcript: start afresh
                 part.transcript_segments = None
+            recording.transcript_edited_at = None
+            recording.transcript_edited_by = None
         recording.transcript_status = "processing"
         recording.transcript_error = None
         await db.commit()
@@ -679,12 +738,57 @@ async def get_transcript(
         {
             "status": status,
             "text": recording.transcript_text if status == "ready" else None,
-            "segments": timeline(recording.parts) if status == "ready" else [],
+            "segments": timeline(recording.parts, recording.speaker_timeline) if status == "ready" else [],
+            "edited": recording.transcript_edited_at is not None,
             "error": recording.transcript_error if status == "failed" else None,
             "parts_done": done,
             "parts_total": total,
+            "language": recording.transcript_language,
         }
     )
+
+
+class TranscriptEdits(BaseModel):
+    edits: list[dict[str, Any]] = Field(min_length=1, max_length=tt.MAX_EDITS)
+
+
+@router.patch("/recordings/{recording_id}/transcript", response_model=None)
+async def edit_transcript(
+    request: Request,
+    recording_id: uuid.UUID,
+    body: TranscriptEdits,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Saves hand corrections to transcript lines ({part, index, text}). The speech model's own
+    words are kept on each changed line, the whole text and summary follow the corrections."""
+    ratelimit.enforce(f"transcript_edit:{user.id}", 60, 3600)
+    recording, _, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
+    if recording.transcript_status != "ready" or recording_id in _transcribing:
+        return _json_error(409, "no_transcript")
+    by_number = {p.part_number: p for p in recording.parts if p.status == "verified"}
+    # Copies: SQLAlchemy only notices a JSON change when the column gets a new value.
+    copies = {n: [dict(seg) for seg in (p.transcript_segments or [])] for n, p in by_number.items()}
+    try:
+        changed = tt.apply_edits(copies, body.edits)
+    except tt.EditError as exc:
+        return JSONResponse({"error": "bad_edit", "detail": str(exc)}, status_code=422)
+    if changed:
+        for n in changed:
+            by_number[n].transcript_segments = copies[n]
+            by_number[n].transcript_text = tt.part_text(copies[n])
+        joined = " ".join(
+            by_number[n].transcript_text or "" for n in sorted(by_number) if by_number[n].transcript_text
+        ).strip()
+        recording.transcript_text = joined or "(no speech detected)"
+        recording.transcript_edited_at = utcnow()
+        recording.transcript_edited_by = user.id
+        await audit.log(
+            db, "recording.transcript_edit", actor=user.id, target_type="recording", target_id=recording.id,
+            request=request, details={"lines": len(body.edits)},
+        )
+        await db.commit()
+    return JSONResponse({"ok": True, "changed": len(changed)})
 
 
 @router.get("/recordings/{recording_id}/insights", response_model=None)
@@ -699,6 +803,44 @@ async def get_insights(
     if recording.transcript_status != "ready" or not recording.transcript_text:
         return _json_error(409, "no_transcript")
     return JSONResponse(insights.extract_insights(recording.transcript_text).as_dict())
+
+
+@router.get("/recordings/{recording_id}/minutes", response_model=None)
+async def meeting_minutes(
+    request: Request,
+    recording_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Printable meeting minutes: who came, the agenda, the summary and the timed transcript on
+    one page ("Print / save as PDF" in the browser). Same access as the transcript (host/admin)."""
+    recording, meeting, _ = await perm.load_recording_for(db, user, recording_id, "transcribe")
+    ready = recording.transcript_status == "ready" and bool(recording.transcript_text)
+    visits = (await db.execute(select(Attendance).where(Attendance.meeting_id == meeting.id))).scalars().all()
+    attendees = [{"name": r.name, "kind": r.kind, "minutes": r.minutes} for r in collab.attendance_summary(list(visits))]
+    invited = sorted((m.user.display_name for m in meeting.members if m.user is not None), key=str.casefold)
+    agenda = (
+        await db.execute(select(AgendaItem).where(AgendaItem.meeting_id == meeting.id).order_by(AgendaItem.position))
+    ).scalars().all()
+    lines = timeline(recording.parts, recording.speaker_timeline) if ready else []
+    await audit.log(db, "recording.minutes", actor=user.id, target_type="recording", target_id=recording.id,
+                    request=request)
+    await db.commit()
+    return templates.TemplateResponse(
+        request,
+        "minutes.html",
+        {
+            "recording": recording,
+            "meeting": meeting,
+            "attendees": attendees,
+            "invited": invited,
+            "agenda": agenda,
+            "summary": insights.extract_insights(recording.transcript_text or "") if ready else None,
+            "lines": lines,
+            "plain_text": recording.transcript_text if ready and not lines else "",
+            "generated_at": utcnow(),
+        },
+    )
 
 
 async def _delete_recording_files(storage: Storage, recording: Recording) -> list[str]:

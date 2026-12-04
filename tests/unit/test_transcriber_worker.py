@@ -23,10 +23,29 @@ class FakeModel:
         if FakeModel.fail:
             raise RuntimeError("bad audio")
         FakeModel.kwargs = kwargs
+        if not isinstance(path, str):  # a clip of one language run (mixed meetings)
+            return [SimpleNamespace(start=0.0, end=len(path) / worker.SAMPLE_RATE, text=" আমরা মিটিং ", avg_logprob=-0.2)], None
         return [
-            SimpleNamespace(start=0.0, end=1.5, text=" আমরা "),
-            SimpleNamespace(start=1.5, end=2.25, text="start "),
+            SimpleNamespace(start=0.0, end=1.5, text=" আমরা ", avg_logprob=-0.1),
+            SimpleNamespace(start=1.5, end=2.25, text="start ", avg_logprob=-1.5),
         ], None
+
+
+class FakeEnglish:
+    """Hears English wherever `english_from` says (seconds into the part); writes "hello team"."""
+
+    english_from: float | None = None
+    used = 0
+
+    def detect_language(self, clip):
+        FakeEnglish.used += 1
+        if FakeEnglish.english_from is not None and clip[0] >= FakeEnglish.english_from:
+            return "en", 0.95, [("en", 0.95), ("bn", 0.03)]
+        return "bn", 0.9, [("bn", 0.9), ("en", 0.05)]
+
+    def transcribe(self, audio, **kwargs):
+        FakeEnglish.kwargs = kwargs
+        return [SimpleNamespace(start=0.0, end=1.0, text=" hello team ", avg_logprob=-0.05)], None
 
 
 @pytest.fixture
@@ -40,6 +59,11 @@ def client(monkeypatch, tmp_path):
     monkeypatch.delenv("WHISPER_BATCH_SIZE", raising=False)
     monkeypatch.setattr(worker, "_get_model", lambda: FakeModel())
     monkeypatch.setattr(worker, "_batched", lambda model: model)  # the fake handles batch_size too
+    FakeEnglish.english_from, FakeEnglish.used = None, 0
+    monkeypatch.setattr(worker, "_get_english_model", lambda: FakeEnglish())
+    # The "audio": each sample holds its own time in seconds, so a clip shows where it was cut from.
+    monkeypatch.setattr(worker, "_decode", lambda path: [i / worker.SAMPLE_RATE for i in range(3 * worker.SAMPLE_RATE)])
+    monkeypatch.setattr(worker, "_speech_chunks", lambda audio: [(0.0, 1.5), (1.5, 2.25)])
     worker._jobs.clear()
     return TestClient(worker.app)
 
@@ -62,27 +86,37 @@ def _wait(client, job_id):
 
 
 def test_job_is_accepted_at_once_and_its_text_collected_later(client):
-    resp = _submit(client)
+    resp = _submit_in(client, "bn")
     assert resp.status_code == 202 and resp.json()["status"] == "queued"
     assert _wait(client, resp.json()["id"]) == {
         "status": "done",
         "text": "আমরা start",
-        "segments": [{"start": 0.0, "end": 1.5, "text": "আমরা"}, {"start": 1.5, "end": 2.25, "text": "start"}],
+        "segments": [
+            {"start": 0.0, "end": 1.5, "text": "আমরা", "confidence": 0.9, "language": "bn"},
+            {"start": 1.5, "end": 2.25, "text": "start", "confidence": 0.22, "language": "bn"},
+        ],
         "error": "",
     }
 
 
 def test_uses_bangla_batched_decoding_and_no_prompt_by_default(client):
-    _wait(client, _submit(client).json()["id"])
+    _wait(client, _submit_in(client, "bn").json()["id"])
     assert FakeModel.kwargs["language"] == "bn"
     assert FakeModel.kwargs["initial_prompt"] is None
-    assert FakeModel.kwargs["batch_size"] == 4 and FakeModel.kwargs["beam_size"] == 1
+    assert FakeModel.kwargs["batch_size"] == 4 and FakeModel.kwargs["beam_size"] == 5
 
 
 def test_batch_size_zero_falls_back_to_one_chunk_at_a_time(client, monkeypatch):
     monkeypatch.setenv("WHISPER_BATCH_SIZE", "0")
-    _wait(client, _submit(client).json()["id"])
+    _wait(client, _submit_in(client, "bn").json()["id"])
     assert "batch_size" not in FakeModel.kwargs and FakeModel.kwargs["vad_filter"] is True
+
+
+def test_mixed_is_the_default_and_each_language_run_is_decoded_on_its_own(client):
+    body = _wait(client, _submit(client).json()["id"])  # no language sent: "auto"
+    assert [s["language"] for s in body["segments"]] == ["bn"]  # nothing sounded English: one Bangla run
+    assert body["text"] == "আমরা meeting" and FakeModel.kwargs["language"] == "bn"
+    assert FakeModel.kwargs["condition_on_previous_text"] is False
 
 
 def test_failed_transcription_is_reported(client):
@@ -274,3 +308,126 @@ def test_failed_model_load_shows_in_health_and_is_retried(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError):
         worker._get_model()  # the next job tries again
     assert len(attempts) == 2
+
+
+
+def _submit_in(client, language):
+    return client.post(
+        "/jobs", files={"file": ("part.webm", b"abc", "video/webm")}, data={"language": language}, headers=_auth()
+    )
+
+
+def test_mixed_meeting_writes_english_sentences_in_english(client, monkeypatch):
+    monkeypatch.setattr(worker, "ENGLISH_MIN_SECONDS", 0.5)  # the fake's second sentence is 0.75 s
+    FakeEnglish.english_from = 1.5  # the second sentence is spoken in English
+    body = _wait(client, _submit_in(client, "auto").json()["id"])
+    assert [(s["text"], s["language"]) for s in body["segments"]] == [("আমরা meeting", "bn"), ("hello team", "en")]
+    assert body["text"] == "আমরা meeting hello team"
+    # times in the part; the last run keeps a little audio after it (padding against cut syllables)
+    assert [(s["start"], s["end"]) for s in body["segments"]] == [(0.0, 1.5), (1.5, 2.5)]
+    assert FakeEnglish.kwargs["language"] == "en"
+
+
+def test_bangla_only_never_asks_the_english_model(client):
+    FakeEnglish.english_from = 0.0
+    body = _wait(client, _submit_in(client, "bn").json()["id"])
+    assert body["text"] == "আমরা start" and FakeEnglish.used == 0
+
+
+def test_english_only_uses_the_english_model_for_the_whole_part(client):
+    body = _wait(client, _submit_in(client, "en").json()["id"])
+    assert body["text"] == "hello team"
+    assert FakeEnglish.kwargs["language"] == "en"
+
+
+def test_unknown_language_is_refused(client):
+    assert _submit_in(client, "fr").status_code == 422
+
+
+def test_short_or_uncertain_sentences_stay_bangla():
+    assert worker.is_english([("en", 0.95), ("bn", 0.03)])
+    assert not worker.is_english([("en", 0.55), ("bn", 0.1)])  # not sure enough
+    assert not worker.is_english([("en", 0.6), ("bn", 0.35)])  # Bangla is close behind
+
+
+@pytest.mark.parametrize(
+    ("bangla_letters", "fixed"),
+    [
+        ("আজকের মিটিং শুরু করি", "আজকের meeting শুরু করি"),
+        ("প্রজেক্টের ডেডলাইন কালকে", "project-এর deadline কালকে"),
+        ("মিটিংয়ে সবাই ছিল", "meeting-এ সবাই ছিল"),
+        ("রিপোর্টটা পাঠাও", "report-টা পাঠাও"),
+        ("কলটা ধরো", "কলটা ধরো"),  # কল is also a Bangla word: left alone
+        ("আমরা বাড়ি যাব", "আমরা বাড়ি যাব"),
+    ],
+)
+def test_common_english_words_get_their_english_spelling_back(bangla_letters, fixed):
+    assert worker.english_loanwords(bangla_letters) == fixed
+
+
+def test_very_short_sentences_go_with_their_neighbour(client):
+    FakeEnglish.english_from = 0.0  # the 1.5 s sentence sounds English; the 0.75 s one is too short to judge
+    body = _wait(client, _submit_in(client, "auto").json()["id"])
+    assert [(s["text"], s["language"], s["start"], s["end"]) for s in body["segments"]] == [("hello team", "en", 0.0, 1.0)]
+    assert FakeEnglish.used == 1
+
+
+def test_language_runs_join_neighbours_and_respect_the_window():
+    runs = worker.language_runs([(0, 2, "bn"), (2.3, 4, None), (4.5, 6, "en"), (6.2, 8, "en"), (8.1, 9, "bn")])
+    assert runs == [(0.0, 4.0, "bn"), (4.5, 8.0, "en"), (8.1, 9.0, "bn")]
+    assert worker.language_runs([(0, 1, None), (1.2, 3, "en")]) == [(0.0, 3.0, "en")]  # unknown start: next known
+    assert worker.language_runs([(0, 1, None)]) == [(0.0, 1.0, "bn")]
+    long = worker.language_runs([(i * 10.0, i * 10.0 + 9, "bn") for i in range(4)], max_seconds=25)
+    assert long == [(0.0, 19.0, "bn"), (20.0, 39.0, "bn")]
+    assert worker.language_runs([]) == []
+
+
+def test_runs_get_padding_but_never_overlap_their_neighbours():
+    runs = [(1.0, 3.0, "bn"), (3.2, 5.0, "en"), (7.0, 9.0, "bn")]
+    assert worker.padded(runs, total=9.2, pad=0.4) == [(0.6, 3.1, "bn"), (3.1, 5.4, "en"), (6.6, 9.2, "bn")]
+    assert worker.padded([(0.0, 1.0, "bn")], total=1.0) == [(0.0, 1.0, "bn")]
+    assert worker.padded([], total=5) == []
+
+
+def test_confidence_turns_log_probability_into_0_to_1():
+    assert worker.confidence(0.0) == 1.0
+    assert worker.confidence(-0.6931) == 0.5
+    assert worker.confidence(-50) == 0.0
+    assert worker.confidence(float("nan")) == 0.0 or worker.confidence(float("nan")) != worker.confidence(float("nan"))
+
+
+def test_hotwords_reach_only_the_english_model(client, monkeypatch):
+    monkeypatch.setattr(worker, "_speech_chunks", lambda audio: [(0.0, 1.5), (1.5, 3.0)])
+    FakeEnglish.english_from = 1.4  # the first sentence is Bangla, the second English
+    FakeEnglish.kwargs, FakeModel.kwargs = {}, {}
+    resp = client.post(
+        "/jobs",
+        files={"file": ("part.webm", b"abc", "video/webm")},
+        data={"language": "auto", "hotwords": "  CSoft   LiveKit "},
+        headers=_auth(),
+    )
+    _wait(client, resp.json()["id"])
+    assert FakeEnglish.kwargs["hotwords"] == "CSoft LiveKit"
+    assert FakeModel.kwargs["language"] == "bn" and FakeModel.kwargs["hotwords"] is None
+
+
+def test_english_only_passes_hotwords_and_reports_confidence(client):
+    resp = client.post(
+        "/jobs",
+        files={"file": ("part.webm", b"abc", "video/webm")},
+        data={"language": "en", "hotwords": "CSoft"},
+        headers=_auth(),
+    )
+    body = _wait(client, resp.json()["id"])
+    assert FakeEnglish.kwargs["hotwords"] == "CSoft"
+    assert body["segments"][0]["confidence"] == 0.95
+
+
+def test_too_long_hotwords_are_refused(client):
+    resp = client.post(
+        "/jobs",
+        files={"file": ("part.webm", b"abc", "video/webm")},
+        data={"language": "auto", "hotwords": "x" * 401},
+        headers=_auth(),
+    )
+    assert resp.status_code == 422

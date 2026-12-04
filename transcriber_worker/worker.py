@@ -16,7 +16,8 @@ Everything is configured with environment variables:
                     "large-v3" (default DEFAULT_MODEL below)
   WHISPER_LANGUAGE  default "bn"; empty = auto-detect per file
   WHISPER_PROMPT    optional spelling/vocabulary hint; off by default (it hurt accuracy in tests)
-  WHISPER_BEAM_SIZE default 1 (greedy): 19.6% vs 18.8% word errors with 5, but ~40% faster
+  WHISPER_BEAM_SIZE default 5: fewer errors (Bangla characters 3.5% vs 4.0% on the mixed test),
+                    ~20-40% slower than 1 (greedy)
   WHISPER_BATCH_SIZE default 4: batched decoding, ~2.8x faster and slightly more accurate on
                     long parts; 0 = one chunk at a time (uses less memory)
   CPU_THREADS       default 2
@@ -25,11 +26,19 @@ Everything is configured with environment variables:
                     Render by hand after a restart (a free quick tunnel's address changes each time)
   TUNNEL_METRICS_URL  where cloudflared's metrics server listens (default http://127.0.0.1:20241)
   WORKER_TMP        folder for uploaded parts while they wait (default: <system temp>/csoft-worker)
+  WHISPER_ENGLISH_MODEL  model that spots English sentences and writes them in English
+                    (default "base", multilingual, ~150 MB; "small" is more accurate, ~0.5 GB)
+
+Each job says which language was spoken: "bn" (Bangla model only), "en" (English model only) or
+"auto" (default, for Bangla, English and mixed meetings): the Bangla model transcribes the part,
+then every sentence the English model clearly hears as English is written again in English, and
+common English words left in Bangla letters ("মিটিং") get their English spelling back.
 """
 from __future__ import annotations
 
 import hmac
 import logging
+import math
 import os
 import queue
 import re
@@ -45,11 +54,21 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Header, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 DEFAULT_MODEL = "IamSanjid/tugstugi_bengaliai-regional-asr_whisper-medium-ct2"
+DEFAULT_ENGLISH_MODEL = "base"
+LANGUAGES = ("auto", "bn", "en")
+SAMPLE_RATE = 16_000
+# A sentence counts as English when the English model is this sure, and English is clearly
+# ahead of Bangla. Short or uncertain sentences stay Bangla - Bangla is the safer guess here.
+ENGLISH_MIN_PROBABILITY = 0.6
+ENGLISH_MIN_SECONDS = 0.8
+RUN_MAX_SECONDS = 25.0  # Whisper hears 30 s at a time; a run stays inside one window
+RUN_PAD_SECONDS = 0.4  # extra audio kept around a run, so its first and last syllables are not cut
+LEAD_IN_SECONDS = 0.3  # silence put before each run: Whisper drops a first syllable that starts at 0 s
 # The app sends one part at a time, so a long queue only ever means abandoned or abusive uploads.
 MAX_WAITING_JOBS = 10
 JOB_KEEP_SECONDS = 3600  # finished results are kept this long for the app to collect
@@ -67,6 +86,8 @@ log = logging.getLogger("transcriber_worker")
 class Job:
     path: Path
     key: str = ""
+    language: str = "auto"  # what was spoken: "auto", "bn" or "en"
+    hotwords: str = ""  # company names and terms the English model should listen for
     status: str = "queued"  # uploading | queued | running | done | failed
     text: str = ""
     segments: list[dict[str, Any]] = field(default_factory=list)  # timed pieces of the text
@@ -78,6 +99,8 @@ class Job:
 _model: Any = None
 _model_error = ""  # why the last attempt to load the model failed ("" = no failure)
 _model_lock = threading.Lock()
+_english_model: Any = None
+_english_lock = threading.Lock()
 _jobs: dict[str, Job] = {}
 _jobs_lock = threading.Lock()
 _queue: queue.Queue[str] = queue.Queue()
@@ -119,6 +142,33 @@ def _get_model() -> Any:
         return _model
 
 
+def _get_english_model() -> Any:
+    global _english_model
+    with _english_lock:
+        if _english_model is None:
+            from faster_whisper import WhisperModel
+
+            _english_model = WhisperModel(
+                os.environ.get("WHISPER_ENGLISH_MODEL", DEFAULT_ENGLISH_MODEL),
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=int(os.environ.get("CPU_THREADS", "2")),
+            )
+        return _english_model
+
+
+def _decode(path: Path) -> Any:
+    from faster_whisper.audio import decode_audio
+
+    return decode_audio(str(path), sampling_rate=SAMPLE_RATE)
+
+
+def is_english(probabilities: list[tuple[str, float]]) -> bool:
+    p = dict(probabilities)
+    english, bangla = p.get("en", 0.0), p.get("bn", 0.0)
+    return english >= ENGLISH_MIN_PROBABILITY and english > 2 * bangla
+
+
 def _failure_kind(exc: BaseException) -> str:
     if isinstance(exc, MemoryError) or "allocate memory" in str(exc).lower():
         return "out_of_memory"
@@ -138,27 +188,140 @@ def _batched(model: Any) -> Any:
     return BatchedInferencePipeline(model=model)
 
 
-def _transcribe_file(path: Path) -> list[dict[str, Any]]:
+def confidence(avg_logprob: float) -> float:
+    """Whisper's average log-probability of a segment's words as 0..1 (1 = completely sure).
+    The app marks lines below about 0.45 for a human to check."""
+    try:
+        return round(min(1.0, max(0.0, math.exp(avg_logprob))), 2)
+    except (OverflowError, TypeError, ValueError):
+        return 0.0
+
+
+def _transcribe_file(path: Path, language: str = "auto", hotwords: str = "") -> list[dict[str, Any]]:
     """The part's speech as segments: [{"start": seconds, "end": seconds, "text": ...}]."""
+    if language == "en":
+        segments = _transcribe_with(_get_english_model(), path, "en", hotwords)
+        return [{**seg, "language": "en"} for seg in segments]
+    if language == "bn":
+        segments = _transcribe_with(_get_model(), path, os.environ.get("WHISPER_LANGUAGE", "bn") or None)
+        return [{**seg, "language": "bn"} for seg in segments]
+    return _routed(path, hotwords)
+
+
+def _speech_chunks(audio: Any) -> list[tuple[float, float]]:
+    """Where people speak, split at short pauses - usually the end of a sentence (seconds)."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    stamps = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=300, speech_pad_ms=200))
+    return [(t["start"] / SAMPLE_RATE, t["end"] / SAMPLE_RATE) for t in stamps]
+
+
+def language_runs(
+    chunks: list[tuple[float, float, str | None]], max_seconds: float = RUN_MAX_SECONDS
+) -> list[tuple[float, float, str]]:
+    """Joins neighbouring chunks of the same language into runs (at most `max_seconds` long), so
+    each model hears whole sentences in its own language. A chunk too short to judge (None)
+    goes with the language before it, or after it at the very start; Bangla if nothing is known."""
+    known = [lang for _s, _e, lang in chunks if lang]
+    previous = known[0] if known else "bn"
+    runs: list[list[Any]] = []
+    for start, end, lang in chunks:
+        lang = lang or previous
+        previous = lang
+        if runs and runs[-1][2] == lang and end - runs[-1][0] <= max_seconds:
+            runs[-1][1] = end
+        else:
+            runs.append([start, end, lang])
+    return [(float(a), float(b), str(c)) for a, b, c in runs]
+
+
+def padded(runs: list[tuple[float, float, str]], total: float, pad: float = RUN_PAD_SECONDS) -> list[tuple[float, float, str]]:
+    """Widens each run by up to `pad` seconds, but never past half the silence to its neighbour,
+    so no word is heard twice by two runs."""
+    out = []
+    for i, (start, end, lang) in enumerate(runs):
+        before = start - runs[i - 1][1] if i else start
+        after = runs[i + 1][0] - end if i + 1 < len(runs) else total - end
+        out.append((max(0.0, start - min(pad, before / 2 if i else before)),
+                    min(total, end + min(pad, after / 2 if i + 1 < len(runs) else after)), lang))
+    return out
+
+
+def _routed(path: Path, hotwords: str = "") -> list[dict[str, Any]]:
+    """Mixed meetings: every sentence goes to the model for its own language. The English model
+    judges each pause-to-pause chunk (it knows both languages); Bangla runs go to the Bangla
+    model, English runs to the English model, so neither has to write the other's language."""
+    audio = _decode(path)
+    english_model = _get_english_model()
+    labelled: list[tuple[float, float, str | None]] = []
+    for start, end in _speech_chunks(audio):
+        lang: str | None = None
+        if end - start >= ENGLISH_MIN_SECONDS:
+            clip = audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
+            _lang, _prob, probabilities = english_model.detect_language(clip)
+            lang = "en" if is_english(probabilities) else "bn"
+        labelled.append((start, end, lang))
+    out: list[dict[str, Any]] = []
+    total = len(audio) / SAMPLE_RATE
+    lead = int(LEAD_IN_SECONDS * SAMPLE_RATE)
+    for start, end, lang in padded(language_runs(labelled), total):
+        clip = audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
+        if hasattr(clip, "dtype"):  # real audio (numpy); tests pass plain lists
+            import numpy as np
+
+            clip = np.concatenate([np.zeros(lead, dtype=clip.dtype), clip])
+            start -= LEAD_IN_SECONDS  # times below are shifted back by the added silence
+        model = english_model if lang == "en" else _get_model()
+        segments, _info = model.transcribe(
+            clip,
+            language=lang,
+            beam_size=int(os.environ.get("WHISPER_BEAM_SIZE", "5")),
+            condition_on_previous_text=False,
+            initial_prompt=(os.environ.get("WHISPER_PROMPT") or None) if lang == "bn" else None,
+            # Company terms only for English: any prompt text hurt the Bangla model in testing.
+            hotwords=(hotwords or None) if lang == "en" else None,
+        )
+        for seg in segments:
+            text = clean_segment_text(seg.text)
+            if lang == "bn":
+                text = english_loanwords(text)
+            if text:
+                out.append({
+                    "start": round(max(0.0, start + seg.start), 2),
+                    "end": round(start + min(seg.end, end - start), 2),
+                    "text": text,
+                    "language": lang,
+                    "confidence": confidence(seg.avg_logprob),
+                })
+    return out
+
+
+def _transcribe_with(model: Any, path: Path, language: str | None, hotwords: str = "") -> list[dict[str, Any]]:
     options: dict[str, Any] = {
-        "language": os.environ.get("WHISPER_LANGUAGE", "bn") or None,
+        "language": language,
         # Off by default: a mixed Bangla/English hint prompt raised the default model's word
         # errors from 18.8% to 50.8% in testing. Only set WHISPER_PROMPT after measuring it.
         "initial_prompt": os.environ.get("WHISPER_PROMPT") or None,
-        "beam_size": int(os.environ.get("WHISPER_BEAM_SIZE", "1")),
+        "beam_size": int(os.environ.get("WHISPER_BEAM_SIZE", "5")),
         "condition_on_previous_text": False,  # stops one bad sentence repeating through the rest
     }
+    if hotwords:
+        options["hotwords"] = hotwords
     batch_size = int(os.environ.get("WHISPER_BATCH_SIZE", "4"))
     if batch_size > 0:
         # Batched: splits the part at pauses and decodes several chunks at once. On a 5.9-minute
         # Bangla part: ~200 s instead of an estimated ~565 s, word errors 21.0% instead of 23.5%.
-        segments, _info = _batched(_get_model()).transcribe(str(path), batch_size=batch_size, **options)
+        segments, _info = _batched(model).transcribe(str(path), batch_size=batch_size, **options)
     else:
-        segments, _info = _get_model().transcribe(
+        segments, _info = model.transcribe(
             str(path), vad_filter=True, vad_parameters={"min_silence_duration_ms": 500}, **options
         )
     cleaned = ((seg, clean_segment_text(seg.text)) for seg in segments)
-    return [{"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text} for seg, text in cleaned if text]
+    return [
+        {"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text, "confidence": confidence(seg.avg_logprob)}
+        for seg, text in cleaned
+        if text
+    ]
 
 
 # Artifacts seen at the start of segments in testing (4 of 25 clips with beam 1): a broken
@@ -166,6 +329,51 @@ def _transcribe_file(path: Path) -> list[dict[str, Any]]:
 # ("opportunityজার্মানির"). Real English is never glued to a Bangla letter without a space - the
 # Bangla model writes English speech in Bangla script anyway - so both are safe to remove.
 _GLUED_LATIN_START = re.compile(r"^\s*[A-Za-z]+(?=[ঀ-৿])")
+
+
+# Office English that the Bangla model writes in Bangla letters. Only words that are clearly
+# English: ordinary Bangla words that look the same (কল = tap, call) are deliberately left out.
+LOANWORDS = {
+    "মিটিং": "meeting", "প্রজেক্ট": "project", "ডেডলাইন": "deadline", "আপডেট": "update", "রিপোর্ট": "report",
+    "ক্লায়েন্ট": "client", "ক্লাইয়েন্ট": "client", "বাজেট": "budget", "টিম": "team", "ইমেইল": "email",
+    "ই-মেইল": "email", "মেইল": "mail", "অফিস": "office", "প্রেজেন্টেশন": "presentation", "স্লাইড": "slide",
+    "ডিজাইন": "design", "ওয়েবসাইট": "website", "অ্যাপ": "app", "সফটওয়্যার": "software", "সার্ভার": "server",
+    "ডাটাবেস": "database", "ডেটাবেস": "database", "কোড": "code", "রিভিউ": "review", "টেস্ট": "test",
+    "টেস্টিং": "testing", "বাগ": "bug", "ফিক্স": "fix", "রিলিজ": "release", "লঞ্চ": "launch", "ফিচার": "feature",
+    "প্ল্যান": "plan", "শিডিউল": "schedule", "টাস্ক": "task", "টার্গেট": "target", "ইস্যু": "issue",
+    "প্রবলেম": "problem", "সলিউশন": "solution", "সাপোর্ট": "support", "সিস্টেম": "system", "ডেটা": "data",
+    "ডাটা": "data", "ফাইল": "file", "ফোল্ডার": "folder", "লিংক": "link", "পাসওয়ার্ড": "password",
+    "অ্যাকাউন্ট": "account", "ইনভয়েস": "invoice", "পেমেন্ট": "payment", "সেলস": "sales", "মার্কেটিং": "marketing",
+    "কাস্টমার": "customer", "প্রোডাক্ট": "product", "ম্যানেজার": "manager", "ম্যানেজমেন্ট": "management",
+    "ইন্টার্ন": "intern", "ট্রেনিং": "training", "ইন্টারভিউ": "interview", "কনফার্ম": "confirm",
+    "অ্যাপ্রুভ": "approve", "ফিডব্যাক": "feedback", "ড্রাফট": "draft", "ডকুমেন্ট": "document",
+    "ডকুমেন্টেশন": "documentation", "ভার্সন": "version", "মোবাইল": "mobile", "ল্যাপটপ": "laptop",
+    "কম্পিউটার": "computer", "ইন্টারনেট": "internet", "নেটওয়ার্ক": "network", "সিকিউরিটি": "security",
+    "রিকোয়ারমেন্ট": "requirement", "ডেমো": "demo", "স্প্রিন্ট": "sprint", "রিমাইন্ডার": "reminder",
+    "অ্যাসাইন": "assign", "অ্যাসাইনমেন্ট": "assignment", "প্রায়োরিটি": "priority", "স্ট্যাটাস": "status",
+    "অ্যাকশন": "action", "এজেন্ডা": "agenda", "ডিসকাস": "discuss", "ফলোআপ": "follow-up", "ব্যাকআপ": "backup",
+}
+# Bangla endings kept after the English word: "মিটিংয়ে" -> "meeting-এ", "প্রজেক্টের" -> "project-এর".
+_ENDINGS = {
+    "য়ের": "-এর", "য়ে": "-এ", "ের": "-এর", "এর": "-এর", "র": "-এর", "ে": "-এ", "তে": "-এ", "টা": "-টা",
+    "টি": "-টি", "গুলো": "-গুলো", "গুলি": "-গুলো", "কে": "-কে", "ও": "-ও", "ই": "-ই",
+}
+_BN_WORD = re.compile(r"[\u0980-\u09ff-]+")
+
+
+def _loanword(word: str) -> str:
+    if word in LOANWORDS:
+        return LOANWORDS[word]
+    for ending in sorted(_ENDINGS, key=len, reverse=True):
+        stem = word[: -len(ending)]
+        if word.endswith(ending) and stem in LOANWORDS:
+            return LOANWORDS[stem] + _ENDINGS[ending]
+    return word
+
+
+def english_loanwords(text: str) -> str:
+    """Gives common English office words written in Bangla letters their English spelling back."""
+    return _BN_WORD.sub(lambda m: _loanword(m.group(0)), text)
 
 
 def clean_segment_text(text: str) -> str:
@@ -186,7 +394,7 @@ def _run_one(job_id: str) -> None:
     error = ""
     segments: list[dict[str, Any]] = []
     try:
-        segments = _transcribe_file(job.path)
+        segments = _transcribe_file(job.path, job.language, job.hotwords)
         status = "done"
     except Exception as exc:
         log.exception("transcription job failed")
@@ -342,11 +550,16 @@ def healthz() -> dict[str, str]:
 
 @app.post("/jobs", response_model=None)
 def create_job(
-    file: UploadFile = File(...), idempotency_key: str = Header(default="", max_length=100)
+    file: UploadFile = File(...),
+    language: str = Form("auto"),
+    hotwords: str = Form("", max_length=400),
+    idempotency_key: str = Header(default="", max_length=100),
 ) -> JSONResponse:
     suffix = Path(file.filename or "part.webm").suffix.lower()
     if suffix not in (".webm", ".mp4"):
         raise HTTPException(status_code=415, detail="unsupported file type")
+    if language not in LANGUAGES:
+        raise HTTPException(status_code=422, detail="language must be auto, bn or en")
     _prune()
     with _jobs_lock:
         if idempotency_key:
@@ -358,7 +571,9 @@ def create_job(
             raise HTTPException(status_code=429, detail="too many jobs waiting")
         job_id = secrets.token_urlsafe(16)
         path = _tmp_dir() / f"{job_id}{suffix}"
-        _jobs[job_id] = Job(path=path, key=idempotency_key, status="uploading")
+        _jobs[job_id] = Job(
+            path=path, key=idempotency_key, language=language, hotwords=" ".join(hotwords.split()), status="uploading"
+        )
     try:
         with path.open("wb") as out:  # streamed in chunks: never the whole part in memory
             shutil.copyfileobj(file.file, out, _COPY_CHUNK)

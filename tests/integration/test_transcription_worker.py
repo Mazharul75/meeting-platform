@@ -111,7 +111,7 @@ async def test_transcript_job_sends_parts_to_the_registered_worker(
     async def healthy(url):
         seen.append(("health", url))
 
-    async def fake_part(data, suffix, worker_url="", key=""):
+    async def fake_part(data, suffix, worker_url="", key="", language="auto", vocabulary=None):
         seen.append(("part", worker_url))
         return transcription.PartText("text")
 

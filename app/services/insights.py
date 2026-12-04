@@ -258,6 +258,13 @@ def extract_insights(transcript: str) -> Insights:
     used: set[int] = {
         i for i, s in enumerate(sentences) if len(s.split()) <= 12 and _has_cue(s, _SKIP_CUES)
     }
+    # A sentence said (or transcribed) twice is listed once: later copies are skipped.
+    seen: set[str] = set()
+    for i, s in enumerate(sentences):
+        key = " ".join(re.sub(r"[।.!?,;:]+", " ", s).casefold().split())
+        if key in seen:
+            used.add(i)
+        seen.add(key)
     for attr, cues in (("agenda", _AGENDA_CUES), ("decisions", _DECISION_CUES)):
         found = [
             i

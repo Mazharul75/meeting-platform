@@ -158,3 +158,18 @@ def test_search_finds_words_inside_transcripts(server, new_page, seed_recording)
     staff.fill("#recording-search", "রিমাইন্ডার")
     staff.wait_for_timeout(1200)
     assert staff.is_hidden("#transcript-results")  # transcripts are for hosts and admins only
+
+
+def test_spoken_language_choice_is_sent_and_remembered(server, new_page, seed_recording):
+    rid = seed_recording("Language choice")
+    page, errors = _strict_page(new_page)
+    login(page, server, HOST)
+    page.goto(f"{server}/recordings/{rid}")
+    assert page.input_value("#transcript-language") == "auto"  # mixed meetings are the default
+    page.select_option("#transcript-language", "en")
+    page.click("#btn-generate-transcript")
+    page.wait_for_selector("#transcript-status.text-danger", timeout=30000)  # no worker in this test
+    assert page.request.get(f"{server}/recordings/{rid}/transcript").json()["language"] == "en"
+    page.reload()
+    assert page.input_value("#transcript-language") == "en"
+    assert not [e for e in errors if "Content Security Policy" in e or "Uncaught" in e], errors

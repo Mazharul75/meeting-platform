@@ -18,7 +18,7 @@ def test_transcribe_local_joins_segment_text(monkeypatch):
     seen_paths = []
 
     class FakeModel:
-        def transcribe(self, path, beam_size, vad_filter):
+        def transcribe(self, path, beam_size, vad_filter, language=None):
             seen_paths.append(path)
             segments = [SimpleNamespace(start=0, text=" Hello there. "), SimpleNamespace(start=2.5, text="How are you? ")]
             return segments, SimpleNamespace(language="en")
@@ -33,7 +33,7 @@ def test_transcribe_local_joins_segment_text(monkeypatch):
 
 def test_transcribe_local_handles_no_speech(monkeypatch):
     class FakeModel:
-        def transcribe(self, path, beam_size, vad_filter):
+        def transcribe(self, path, beam_size, vad_filter, language=None):
             return [], SimpleNamespace(language="en")
 
     monkeypatch.setattr(transcription, "_model", lambda: FakeModel())
@@ -41,7 +41,7 @@ def test_transcribe_local_handles_no_speech(monkeypatch):
 
 
 async def test_no_worker_address_uses_the_built_in_model(monkeypatch):
-    monkeypatch.setattr(transcription, "_transcribe_local", lambda data, suffix: transcription.PartText("local text"))
+    monkeypatch.setattr(transcription, "_transcribe_local", lambda data, suffix, language, vocabulary: transcription.PartText("local text"))
     assert (await transcription.transcribe_part(b"x", ".webm")).text == "local text"
 
 
@@ -85,14 +85,15 @@ async def test_part_is_uploaded_as_a_job_then_polled_until_done(monkeypatch, fak
             "segments": [{"start": 0.4, "end": 2.0, "text": "আমরা meeting শুরু করছি"}],
         }),
     ])
-    part = await transcription.transcribe_part(b"x", ".webm", WORKER, key="part-1")
+    part = await transcription.transcribe_part(b"x", ".webm", WORKER, key="part-1", language="auto")
     assert part.text == "আমরা meeting শুরু করছি"
-    assert part.segments == [{"start": 0.4, "text": "আমরা meeting শুরু করছি"}]
+    assert part.segments == [{"start": 0.4, "end": 2.0, "text": "আমরা meeting শুরু করছি"}]
     upload = calls[0]
     assert (upload.method, str(upload.url)) == ("POST", "https://worker.trycloudflare.com/jobs")
     assert upload.headers["Authorization"] == "Bearer tok"
     assert upload.headers["Idempotency-Key"] == "part-1"  # a retried upload never queues twice
     assert b'filename="part.webm"' in upload.content
+    assert b'name="language"' in upload.content and b"auto" in upload.content
     assert [(c.method, str(c.url)) for c in calls[1:]] == [("GET", "https://worker.trycloudflare.com/jobs/job1")] * 2
 
 
@@ -186,3 +187,56 @@ def test_worker_segments_are_checked_before_they_are_kept():
     assert transcription.clean_segments(raw) == [{"start": 1.23, "text": "ok"}]
     assert transcription.clean_segments("nonsense") == []
     assert len(transcription.clean_segments([{"start": 1, "text": "x"}] * 10_000)) == transcription.MAX_SEGMENTS
+
+
+def test_clean_segments_keeps_valid_end_language_and_confidence_only():
+    raw = [
+        {"start": 1, "end": 2.5, "text": " a ", "language": "en", "confidence": 0.81234},
+        {"start": 3, "end": 2, "text": "b", "language": "fr", "confidence": 1.7},  # bad extras dropped
+        {"start": 4, "end": float("inf"), "text": "c", "confidence": True},
+        {"start": True, "text": "bool start is not a time"},
+    ]
+    assert transcription.clean_segments(raw) == [
+        {"start": 1.0, "end": 2.5, "text": "a", "language": "en", "confidence": 0.81},
+        {"start": 3.0, "text": "b"},
+        {"start": 4.0, "text": "c"},
+    ]
+
+
+def test_clean_segments_applies_the_company_vocabulary():
+    from app.services.transcript_tools import parse_vocabulary
+
+    vocab, _ = parse_vocabulary("see soft => CSoft")
+    assert transcription.clean_segments([{"start": 0, "text": "welcome to see soft"}], vocab)[0]["text"] == (
+        "welcome to CSoft"
+    )
+
+
+async def test_vocabulary_terms_are_sent_as_hotwords_and_corrections_applied(monkeypatch, fake_clock):
+    from app.services.transcript_tools import parse_vocabulary
+
+    calls = _use_worker(monkeypatch, [
+        httpx.Response(202, json={"id": "j", "status": "queued"}),
+        httpx.Response(200, json={"status": "done", "text": "see soft demo",
+                                  "segments": [{"start": 0, "text": "see soft demo"}]}),
+    ])
+    vocab, _ = parse_vocabulary("see soft => CSoft\nLiveKit")
+    part = await transcription.transcribe_part(b"x", ".webm", WORKER, key="k", vocabulary=vocab)
+    assert part.text == "CSoft demo"
+    assert b'name="hotwords"' in calls[0].content and b"LiveKit CSoft" in calls[0].content
+
+
+async def test_vocabulary_fixes_plain_text_when_the_worker_sends_no_segments(monkeypatch, fake_clock):
+    from app.services.transcript_tools import parse_vocabulary
+
+    _use_worker(monkeypatch, [
+        httpx.Response(202, json={"id": "j", "status": "queued"}),
+        httpx.Response(200, json={"status": "done", "text": "see soft"}),
+    ])
+    vocab, _ = parse_vocabulary("see soft => CSoft")
+    assert (await transcription.transcribe_part(b"x", ".webm", WORKER, key="k", vocabulary=vocab)).text == "CSoft"
+
+
+def test_local_segments_carry_end_and_confidence():
+    seg = SimpleNamespace(start=0.0, end=1.0, text="hi", avg_logprob=-0.6931)
+    assert transcription._local_segment(seg) == {"start": 0.0, "end": 1.0, "text": "hi", "confidence": pytest.approx(0.5, abs=1e-4)}

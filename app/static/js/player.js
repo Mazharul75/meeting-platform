@@ -62,6 +62,13 @@ function init() {
     else if (status) status.textContent = "Finished.";
   });
 
+  // Tells the transcript where playback is, so it can highlight the line and show a caption.
+  video.addEventListener("timeupdate", () => {
+    document.dispatchEvent(
+      new CustomEvent("player:time", { detail: { part: parts[index].n, time: video.currentTime } }),
+    );
+  });
+
   video.addEventListener("playing", () => {
     retriedIndex = -1; // it plays: a later error may be an expired link again
   });

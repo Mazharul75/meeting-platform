@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% set nav = "recordings" %}
+{% block title %}Minutes - {{ meeting.title }}{% endblock %}
+{% block content %}
+<div class="minutes-toolbar no-print d-flex flex-wrap gap-2 mb-3">
+  <a class="btn btn-outline-secondary" href="/recordings/{{ recording.id }}"><svg class="icon"><use href="#i-back"/></svg>Back to the recording</a>
+  <button class="btn btn-primary" type="button" data-print><svg class="icon"><use href="#i-download"/></svg>Print or save as PDF</button>
+</div>
+<article class="minutes card ticks"><div class="card-body">
+  <header class="minutes-head">
+    <p class="minutes-kicker">Meeting minutes</p>
+    <h1 lang="bn">{{ meeting.title }}</h1>
+    <dl class="minutes-facts">
+      <div><dt>Date</dt><dd>{{ meeting.scheduled_start | dt(current_user.timezone) }}</dd></div>
+      <div><dt>Recording length</dt><dd>{{ recording.total_duration_ms | duration }}</dd></div>
+      <div><dt>Host</dt><dd>{{ meeting.host.display_name }}</dd></div>
+      {% if recording.transcript_edited_at %}<div><dt>Transcript</dt><dd>corrected by hand</dd></div>{% endif %}
+    </dl>
+  </header>
+
+  <section class="minutes-section">
+    <h2>Attendance</h2>
+    {% if attendees %}
+    <table class="table table-sm minutes-table">
+      <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Time in the meeting</th></tr></thead>
+      <tbody>{% for a in attendees %}<tr><td>{{ a.name }}</td><td>{{ a.kind }}</td><td>{{ a.minutes }} min</td></tr>{% endfor %}</tbody>
+    </table>
+    {% elif invited %}<p>Invited: {{ invited | join(", ") }}.</p>
+    {% else %}<p class="text-secondary">No attendance was recorded.</p>{% endif %}
+  </section>
+
+  {% if agenda %}
+  <section class="minutes-section">
+    <h2>Agenda</h2>
+    <ol class="minutes-list" lang="bn">{% for item in agenda %}<li>{{ item.title }} <span class="text-secondary">({{ item.minutes }} min{{ ', done' if item.done }})</span></li>{% endfor %}</ol>
+  </section>
+  {% elif summary and summary.agenda %}
+  <section class="minutes-section">
+    <h2>Agenda (as said in the meeting)</h2>
+    <ul class="minutes-list" lang="bn">{% for a in summary.agenda %}<li>{{ a }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+
+  {% if summary %}
+    {% if summary.decisions %}<section class="minutes-section"><h2>Decisions</h2>
+      <ul class="minutes-list" lang="bn">{% for d in summary.decisions %}<li>{{ d }}</li>{% endfor %}</ul></section>{% endif %}
+    {% if summary.action_items %}<section class="minutes-section"><h2>Action items</h2>
+      <table class="table table-sm minutes-table" lang="bn">
+        <thead><tr><th scope="col">Task</th><th scope="col">Owner</th><th scope="col">Due</th></tr></thead>
+        <tbody>{% for a in summary.action_items %}<tr><td>{{ a.text }}</td><td>{{ a.owner or "-" }}</td><td>{{ a.due or "-" }}</td></tr>{% endfor %}</tbody>
+      </table></section>{% endif %}
+    {% if summary.key_points %}<section class="minutes-section"><h2>Key points</h2>
+      <ul class="minutes-list" lang="bn">{% for k in summary.key_points %}<li>{{ k }}</li>{% endfor %}</ul></section>{% endif %}
+    {% if not (summary.decisions or summary.action_items or summary.key_points) %}
+      <section class="minutes-section"><h2>Summary</h2><p class="text-secondary">No decisions or tasks could be picked out of the transcript.</p></section>
+    {% endif %}
+  {% endif %}
+
+  <section class="minutes-section">
+    <h2>Transcript</h2>
+    {% if lines %}
+    <div class="minutes-transcript" lang="bn">
+      {% for line in lines %}<p><span class="minutes-time">{{ line.at | clock }}</span>{% if line.speaker %}<strong>{{ line.speaker }}:</strong> {% endif %}{{ line.text }}</p>{% endfor %}
+    </div>
+    {% elif plain_text %}<p class="minutes-transcript" lang="bn">{{ plain_text }}</p>
+    {% else %}<p class="text-secondary">There is no transcript yet. Generate it on the recording page first.</p>{% endif %}
+  </section>
+  <footer class="minutes-foot">Made with CSoft Meetings on {{ generated_at | dt(current_user.timezone) }}. The summary is picked out automatically; please check it against the transcript.</footer>
+</div></article>
+{% endblock %}
+{% block scripts %}<script src="{{ static('js/print.js') }}"></script>{% endblock %}

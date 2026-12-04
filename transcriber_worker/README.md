@@ -12,8 +12,15 @@ with about 2 GB of free RAM, for example an office PC that stays on.
 | Whisper `large-v3` | 70% | 31.5% |
 | **Bangla fine-tune (default here)** | **19.6%** | **4.6%** |
 
-English spoken in the meeting comes out phonetically in Bangla script ("গুড মর্নিং"), which
-Bangla readers can follow. Re-run the comparison on your own audio with
+Meetings can be in Bangla, English or both. The page asks "Spoken language" (default: Bangla,
+English or mixed). In that mode the recording is cut at short pauses (usually sentence ends); a
+small multilingual model (Whisper `base`, ~150 MB) decides for each piece whether it is English,
+and neighbouring pieces of the same language are joined (at most 25 s). Bangla pieces go to the
+Bangla model, English pieces to the English model, so each writes only its own language. Common
+English office words inside Bangla sentences ("মিটিং") get their English spelling back. On a test
+recording of 8 Bangla and 8 English sentences, English word errors fell from 100% (Bangla-only) to
+2.2%, and it ran about 4x faster than Bangla-then-recheck. "English only" uses the English model
+for the whole recording; "Bangla only" the Bangla model. Re-run the comparison on your own audio with
 `python -m scripts.eval_transcription <folder of audio + .txt> --models <model ids>`.
 
 ## Start it on a Windows PC (one command)
@@ -43,8 +50,8 @@ presses the button again. Requests without the token are rejected; audio is dele
 ## Settings (environment variables)
 
 `WORKER_TOKEN` (required), `APP_URL`, `WHISPER_MODEL` (any CTranslate2 Whisper model, default
-the Bangla fine-tune), `WHISPER_LANGUAGE` (default `bn`), `WHISPER_BEAM_SIZE` (default 1;
-5 gives 18.8% instead of 19.6% word errors but is ~40% slower), `WHISPER_PROMPT` (off - a hint
+the Bangla fine-tune), `WHISPER_LANGUAGE` (default `bn`), `WHISPER_BEAM_SIZE` (default 5,
+the most accurate; 1 is ~20-40% faster), `WHISPER_PROMPT` (off - a hint
 prompt raised word errors to 50.8% in testing), `CPU_THREADS`, `TUNNEL_METRICS_URL`.
 `run_worker.ps1` sets these from its parameters. A `Dockerfile` is included for Linux hosts.
 
@@ -53,3 +60,14 @@ prompt raised word errors to 50.8% in testing), `CPU_THREADS`, `TUNNEL_METRICS_U
 About 2 GB of free RAM. Expect roughly 1-3 minutes of work per minute of audio on a 4-core CPU.
 On a laptop with only ~1 GB free (8 GB total, browser open) Windows swapped the model to disk and
 it took 12x the audio length - close other programs or use a PC with more RAM.
+
+## Company vocabulary and confidence (December 2026)
+
+- Each job may carry `hotwords` (up to 400 characters), built from the admin page
+  **Admin → Transcript vocabulary**. They are passed only to the English model (any prompt text
+  hurt the Bangla model in testing). Corrections such as `see soft => CSoft` are applied by the
+  web app itself, so they work with any worker version.
+- Every segment now includes `confidence` (0 to 1, from Whisper's average log-probability). The
+  recording page marks lines below 0.45 with "check".
+- Update the office PC: copy the new `worker.py`, then restart `run_worker.ps1`. An older worker
+  still works with the new app; its lines just have no confidence marks.

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from app.config import get_settings
+from app.services.transcript_tools import Vocabulary, apply_vocabulary
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -72,8 +73,16 @@ class PartText:
     segments: list[dict[str, Any]] = field(default_factory=list)  # [{"start": seconds, "text": ...}]
 
 
-def clean_segments(raw: object) -> list[dict[str, Any]]:
-    """Keeps only well-formed pieces from a worker's answer: a finite start time >= 0 and text."""
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def clean_segments(raw: object, vocabulary: Vocabulary | None = None) -> list[dict[str, Any]]:
+    """Keeps only well-formed pieces from a worker's answer: a finite start time >= 0 and text.
+    Optional extras are kept when valid: `end` (> start), `language` ("bn"/"en") and
+    `confidence` (0..1, how sure the speech model was). The company vocabulary is applied."""
     segments: list[dict[str, Any]] = []
     if not isinstance(raw, list):
         return segments
@@ -81,14 +90,25 @@ def clean_segments(raw: object) -> list[dict[str, Any]]:
     for item in raw[:MAX_SEGMENTS]:
         if not isinstance(item, dict):
             continue
-        start, text = item.get("start"), item.get("text")
-        if not isinstance(start, int | float) or not math.isfinite(start) or start < 0 or not isinstance(text, str):
+        start, text = _number(item.get("start")), item.get("text")
+        if start is None or start < 0 or not isinstance(text, str):
             continue
         text = text.strip()
+        if vocabulary is not None:
+            text = apply_vocabulary(text, vocabulary)
         total += len(text)
         if not text or total > MAX_PART_TEXT:
             continue
-        segments.append({"start": round(float(start), 2), "text": text})
+        seg: dict[str, Any] = {"start": round(start, 2), "text": text}
+        end = _number(item.get("end"))
+        if end is not None and end > start:
+            seg["end"] = round(end, 2)
+        if item.get("language") in ("bn", "en"):
+            seg["language"] = item["language"]
+        confidence = _number(item.get("confidence"))
+        if confidence is not None and 0 <= confidence <= 1:
+            seg["confidence"] = round(confidence, 2)
+        segments.append(seg)
     return segments
 
 
@@ -112,13 +132,28 @@ def _model() -> WhisperModel:
     return WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8", cpu_threads=1)
 
 
-def _transcribe_local(data: bytes, suffix: str) -> PartText:
+LANGUAGES = ("auto", "bn", "en")  # what the people in the recording spoke
+
+
+def _local_segment(seg: Any) -> dict[str, Any]:
+    out = {"start": seg.start, "end": getattr(seg, "end", None), "text": seg.text}
+    logprob = getattr(seg, "avg_logprob", None)
+    if isinstance(logprob, int | float) and math.isfinite(logprob):
+        out["confidence"] = min(1.0, math.exp(logprob))
+    return out
+
+
+def _transcribe_local(
+    data: bytes, suffix: str, language: str = "auto", vocabulary: Vocabulary | None = None
+) -> PartText:
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
         f.write(data)
         path = Path(f.name)
     try:
-        segments, _info = _model().transcribe(str(path), beam_size=1, vad_filter=True)
-        timed = clean_segments([{"start": seg.start, "text": seg.text} for seg in segments])
+        segments, _info = _model().transcribe(
+            str(path), beam_size=1, vad_filter=True, language=None if language == "auto" else language
+        )
+        timed = clean_segments([_local_segment(seg) for seg in segments], vocabulary)
         return PartText(text=" ".join(seg["text"] for seg in timed), segments=timed)
     finally:
         path.unlink(missing_ok=True)
@@ -168,7 +203,14 @@ async def check_worker(url: str) -> None:
 
 
 async def _transcribe_remote(
-    data: bytes, suffix: str, url: str, token: str, budget_seconds: int, key: str
+    data: bytes,
+    suffix: str,
+    url: str,
+    token: str,
+    budget_seconds: int,
+    key: str,
+    language: str = "auto",
+    vocabulary: Vocabulary | None = None,
 ) -> PartText:
     """Uploads the part as a job, then polls for the result - no request is long-running, so a
     tunnel or proxy that cuts slow requests off (Cloudflare: 100 seconds) does not matter.
@@ -178,9 +220,14 @@ async def _transcribe_remote(
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
     files = {"file": (f"part{suffix}", data, _MIME_BY_SUFFIX.get(suffix, "application/octet-stream"))}
     deadline = time.monotonic() + budget_seconds
+    form = {"language": language}
+    if vocabulary is not None and vocabulary.hotwords:
+        form["hotwords"] = vocabulary.hotwords  # names the English model should listen for
     async with _client() as client:
         for attempt in (1, 2):  # a worker that restarted has forgotten the job: upload it once more
-            resp = await _request(client, "POST", f"{base}/jobs", deadline, files=files, headers=headers)
+            resp = await _request(
+                client, "POST", f"{base}/jobs", deadline, files=files, data=form, headers=headers
+            )
             if resp.status_code != 202:
                 raise TranscriptionError(f"transcription worker refused the job: HTTP {resp.status_code}")
             job_url = f"{base}/jobs/{resp.json()['id']}"
@@ -194,9 +241,14 @@ async def _transcribe_remote(
                     raise TranscriptionError(f"transcription job lost: HTTP {resp.status_code}")
                 body = resp.json()
                 if body.get("status") == "done":
+                    segments = clean_segments(body.get("segments"), vocabulary)
                     text = body.get("text", "")
-                    text = text.strip()[:MAX_PART_TEXT] if isinstance(text, str) else ""
-                    return PartText(text=text, segments=clean_segments(body.get("segments")))
+                    text = text.strip() if isinstance(text, str) else ""
+                    if segments:  # the timed pieces already carry the vocabulary fixes
+                        text = " ".join(seg["text"] for seg in segments)
+                    elif vocabulary is not None:
+                        text = apply_vocabulary(text, vocabulary)
+                    return PartText(text=text[:MAX_PART_TEXT], segments=segments)
                 if body.get("status") == "failed":
                     if body.get("error") == "out_of_memory":
                         raise TranscriptionError("transcription worker ran out of memory", OUT_OF_MEMORY_MESSAGE)
@@ -206,10 +258,19 @@ async def _transcribe_remote(
     raise TranscriptionError("transcription worker lost the job twice")
 
 
-async def transcribe_part(data: bytes, suffix: str, worker_url: str = "", key: str = "") -> PartText:
+async def transcribe_part(
+    data: bytes,
+    suffix: str,
+    worker_url: str = "",
+    key: str = "",
+    language: str = "auto",
+    vocabulary: Vocabulary | None = None,
+) -> PartText:
     """Transcribes one recording part (a self-contained webm/mp4 file) and returns its text.
     worker_url: the worker's current address (see worker_registry); empty = built-in model.
-    key: identifies the part, so the worker never queues the same part twice."""
+    key: identifies the part, so the worker never queues the same part twice.
+    language: what was spoken - "auto" (Bangla, English or mixed), "bn" or "en".
+    vocabulary: the company's own words (corrections applied to the text, terms sent as hints)."""
     if worker_url:
         settings = get_settings()
         return await _transcribe_remote(
@@ -219,6 +280,8 @@ async def transcribe_part(data: bytes, suffix: str, worker_url: str = "", key: s
             settings.transcription_worker_token,
             settings.transcription_timeout_seconds,
             key,
+            language,
+            vocabulary,
         )
-    part = await asyncio.to_thread(_transcribe_local, data, suffix)
+    part = await asyncio.to_thread(_transcribe_local, data, suffix, language, vocabulary)
     return PartText(text=part.text[:MAX_PART_TEXT], segments=part.segments)

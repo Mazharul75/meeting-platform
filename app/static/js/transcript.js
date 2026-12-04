@@ -1,20 +1,25 @@
 // Free transcript generation on the recording page (host/admin only). The server transcribes
 // the recording's parts in the background; this page starts the job and polls until it is
 // done, so nothing waits on one long request. The poll also keeps Render's free instance awake.
+import { hasBangla, toBanglish } from "./banglish.js";
+
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 5000;
 const HIDDEN_POLL_MS = 30000; // a background tab still polls, slower, so the server stays awake
 const MAX_POLL_FAILURES = 8; // network blips while Render wakes up or redeploys: about 2 minutes
 let latestSummary = ""; // read by the one "Download summary" handler, so a regenerate never adds a second
 
-async function call(url, method) {
+async function call(url, method, body) {
+  const headers = {
+    Accept: "application/json",
+    "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content,
+  };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(url, {
     method,
     credentials: "same-origin",
-    headers: {
-      Accept: "application/json",
-      "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content,
-    },
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = null;
   try {
@@ -65,19 +70,95 @@ export function clock(seconds) {
   return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
 
-export function timedText(segments) {
-  return segments.map((seg) => `[${clock(seg.at)}] ${seg.text}`).join("\n");
+// The text as shown: Bangla script, or the same words in Latin letters ("Banglish").
+export const shown = (text, latin) => (latin ? toBanglish(text) : text);
+
+export function timedText(segments, latin = false) {
+  return segments
+    .map((seg) => `[${clock(seg.at)}] ${seg.speaker ? `${seg.speaker}: ` : ""}${shown(seg.text, latin)}`)
+    .join("\n");
+}
+
+export const LOW_CONFIDENCE = 0.45; // same limit as the server: below it, the line is marked "check"
+export const isUnsure = (seg) => typeof seg.confidence === "number" && seg.confidence < LOW_CONFIDENCE;
+
+// When a line ends: its own end time, else where the next line starts (at most 6 s later).
+export function lineEnd(segments, i) {
+  const seg = segments[i];
+  if (typeof seg.end_at === "number" && seg.end_at > seg.at) return seg.end_at;
+  const next = segments[i + 1];
+  return next && next.at > seg.at ? Math.min(next.at, seg.at + 6) : seg.at + 4;
+}
+
+// 3725.5 -> "01:02:05,500" (SubRip) or "01:02:05.500" (WebVTT)
+export function stamp(seconds, sep = ",") {
+  const ms = Math.max(0, Math.round(seconds * 1000));
+  const h = String(Math.floor(ms / 3600000)).padStart(2, "0");
+  const m = String(Math.floor((ms % 3600000) / 60000)).padStart(2, "0");
+  const s = String(Math.floor((ms % 60000) / 1000)).padStart(2, "0");
+  return `${h}:${m}:${s}${sep}${String(ms % 1000).padStart(3, "0")}`;
+}
+
+/** Subtitles for video players and editors: SubRip (.srt) or WebVTT (.vtt). */
+export function subtitles(segments, format = "srt", latin = false) {
+  const sep = format === "vtt" ? "." : ",";
+  const cues = segments.map((seg, i) => {
+    const who = seg.speaker ? `${seg.speaker}: ` : "";
+    const range = `${stamp(seg.at, sep)} --> ${stamp(lineEnd(segments, i), sep)}`;
+    const text = `${who}${shown(seg.text, latin)}`;
+    return format === "vtt" ? `${range}\n${text}` : `${i + 1}\n${range}\n${text}`;
+  });
+  return (format === "vtt" ? "WEBVTT\n\n" : "") + cues.join("\n\n") + "\n";
+}
+
+/** Talk time per speaker, longest first: [{name, seconds, share}] (share in whole percent). */
+export function talkTime(segments) {
+  const totals = new Map();
+  segments.forEach((seg, i) => {
+    if (!seg.speaker) return;
+    totals.set(seg.speaker, (totals.get(seg.speaker) || 0) + (lineEnd(segments, i) - seg.at));
+  });
+  const all = [...totals.values()].reduce((a, b) => a + b, 0);
+  return [...totals.entries()]
+    .map(([name, seconds]) => ({ name, seconds, share: all ? Math.round((seconds * 100) / all) : 0 }))
+    .sort((a, b) => b.seconds - a.seconds);
+}
+
+/** The line being played: the last line of that part that started at or before `time`. */
+export function lineAt(segments, part, time) {
+  let found = -1;
+  segments.forEach((seg, i) => {
+    if (seg.part === part && seg.start <= time + 0.05) found = i;
+  });
+  if (found >= 0 && segments[found].part === part) {
+    const end = lineEnd(segments, found) - segments[found].at + segments[found].start;
+    if (time > end + 2) return -1; // in a silence after the line
+  }
+  return found;
+}
+
+/** Lines that contain the search words (in either script), as indexes. */
+export function matchingLines(segments, query) {
+  const q = (query || "").trim().toLocaleLowerCase();
+  if (!q) return segments.map((_s, i) => i);
+  return segments
+    .map((seg, i) => [seg, i])
+    .filter(([seg]) =>
+      [seg.text, toBanglish(seg.text), seg.speaker || ""].some((t) => t.toLocaleLowerCase().includes(q)),
+    )
+    .map(([, i]) => i);
 }
 
 /** Shows the transcript as lines, each with its time: clicking the time plays the recording
  * from there (the player listens for "player:seek"). Returns false when there are no times. */
-export function renderTimeline(segments) {
+export function renderTimeline(segments, { latin = false, editing = false } = {}) {
   const box = $("transcript-lines");
   if (!box || !segments || !segments.length) return false;
   box.replaceChildren();
-  for (const seg of segments) {
+  segments.forEach((seg, i) => {
     const line = document.createElement("p");
-    line.className = "ts-line";
+    line.className = `ts-line${isUnsure(seg) ? " ts-unsure" : ""}`;
+    line.dataset.i = String(i);
     const jump = document.createElement("button");
     jump.type = "button";
     jump.className = "ts-jump";
@@ -85,11 +166,42 @@ export function renderTimeline(segments) {
     jump.setAttribute("aria-label", `Play from ${clock(seg.at)}`);
     jump.dataset.part = String(seg.part);
     jump.dataset.start = String(seg.start);
-    const text = document.createElement("span");
-    text.textContent = seg.text;
-    line.append(jump, text);
+    line.append(jump);
+    if (seg.speaker) {
+      const who = document.createElement("span");
+      who.className = "ts-speaker";
+      who.textContent = `${seg.speaker}:`;
+      line.append(who);
+    }
+    if (editing) {
+      const input = document.createElement("textarea");
+      input.className = "form-control form-control-sm ts-edit";
+      input.rows = 2;
+      input.value = seg.text;
+      input.dataset.i = String(i);
+      input.setAttribute("aria-label", `Text at ${clock(seg.at)}`);
+      line.append(input);
+    } else {
+      const text = document.createElement("span");
+      text.textContent = shown(seg.text, latin);
+      if (!latin && seg.language === "en") text.lang = "en";
+      line.append(text);
+      if (isUnsure(seg)) {
+        const flag = document.createElement("span");
+        flag.className = "ts-flag";
+        flag.textContent = "check";
+        flag.title = "The speech model was unsure here - compare with the recording.";
+        line.append(flag);
+      }
+      if (seg.edited) {
+        const mark = document.createElement("span");
+        mark.className = "ts-edited";
+        mark.textContent = "edited";
+        line.append(mark);
+      }
+    }
     box.append(line);
-  }
+  });
   box.classList.remove("d-none");
   $("transcript-text")?.classList.add("d-none"); // still holds the plain text for "Copy transcript"
   return true;
@@ -219,17 +331,135 @@ function init() {
   };
 
   let segments = [];
+  let plainText = "";
+  let latin = false;
+  let editing = false;
+  let current = -1;
+
+  function redraw() {
+    renderTimeline(segments, { latin, editing });
+    const textEl = $("transcript-text");
+    if (textEl) textEl.textContent = segments.length ? timedText(segments, latin) : shown(plainText, latin);
+    applyFilter();
+    renderTalkTime();
+    const extras = $("transcript-extras");
+    extras?.classList.toggle("d-none", !segments.length);
+    $("unsure-note")?.classList.toggle("d-none", !segments.some(isUnsure));
+    $("btn-script")?.classList.toggle("d-none", !hasBangla(plainText));
+    current = -1;
+  }
+
+  function applyFilter() {
+    const query = $("transcript-find")?.value || "";
+    const keep = new Set(matchingLines(segments, query));
+    document.querySelectorAll("#transcript-lines .ts-line").forEach((el) => {
+      el.classList.toggle("d-none", !keep.has(Number(el.dataset.i)));
+    });
+    const count = $("transcript-find-count");
+    if (count) count.textContent = query.trim() ? `${keep.size} of ${segments.length} lines` : "";
+  }
+
+  function renderTalkTime() {
+    const box = $("talk-time");
+    if (!box) return;
+    const rows = talkTime(segments);
+    box.replaceChildren();
+    $("talk-time-card")?.classList.toggle("d-none", rows.length < 1);
+    for (const row of rows) {
+      const li = document.createElement("li");
+      li.className = "talk-row";
+      const name = document.createElement("span");
+      name.className = "talk-name";
+      name.textContent = row.name;
+      const bar = document.createElement("progress");
+      bar.className = "storage-meter talk-bar";
+      bar.max = 100;
+      bar.value = row.share;
+      bar.setAttribute("aria-label", `${row.name}: ${row.share}% of the talking`);
+      const value = document.createElement("span");
+      value.className = "talk-value";
+      value.textContent = `${clock(row.seconds)} · ${row.share}%`;
+      li.append(name, bar, value);
+      box.append(li);
+    }
+  }
 
   function showResult(text, timed) {
     busy(false);
-    const textEl = $("transcript-text");
-    if (textEl) textEl.textContent = text;
+    plainText = text || "";
     segments = timed || [];
-    renderTimeline(segments);
+    editing = false;
+    setEditing(false);
+    redraw();
     $("transcript-result")?.classList.remove("d-none");
     $("transcript-controls")?.classList.add("d-none");
     loadInsights(cfg);
   }
+
+  function setEditing(on) {
+    editing = on;
+    $("edit-actions")?.classList.toggle("d-none", !on);
+    $("view-actions")?.classList.toggle("d-none", on);
+    if (on && latin) toggleScript(); // corrections are made in the original script
+  }
+
+  function toggleScript() {
+    latin = !latin;
+    const btn = $("btn-script");
+    const label = btn?.querySelector(".lbl");
+    if (label) label.textContent = latin ? "Show Bangla script" : "Show in Latin letters (Banglish)";
+    btn?.setAttribute("aria-pressed", String(latin));
+    redraw();
+  }
+
+  async function saveEdits() {
+    const edits = [];
+    document.querySelectorAll("#transcript-lines .ts-edit").forEach((input) => {
+      const seg = segments[Number(input.dataset.i)];
+      const text = input.value.replace(/\s+/g, " ").trim();
+      if (seg && text !== seg.text) edits.push({ part: seg.part, index: seg.index, text });
+    });
+    const note = $("edit-status");
+    if (!edits.length) {
+      setEditing(false);
+      redraw();
+      return;
+    }
+    if (note) note.textContent = "Saving…";
+    let result;
+    try {
+      result = await call(cfg.url, "PATCH", { edits });
+    } catch (_) {
+      result = { ok: false };
+    }
+    if (!result.ok) {
+      if (note) note.textContent = "Could not save the changes. Please try again.";
+      return;
+    }
+    if (note) note.textContent = `Saved ${edits.length} change${edits.length === 1 ? "" : "s"}.`;
+    const fresh = await call(cfg.url, "GET").catch(() => ({ ok: false }));
+    if (fresh.ok && fresh.data && fresh.data.status === "ready") showResult(fresh.data.text, fresh.data.segments);
+  }
+
+  // The player says where it is: highlight that line and show it as a caption under the video.
+  document.addEventListener("player:time", (e) => {
+    if (!segments.length || editing) return;
+    const i = lineAt(segments, e.detail.part, e.detail.time);
+    if (i === current) return;
+    document.querySelector("#transcript-lines .ts-current")?.classList.remove("ts-current");
+    current = i;
+    const caption = $("player-caption");
+    if (i < 0) {
+      caption?.classList.add("d-none");
+      return;
+    }
+    document.querySelector(`#transcript-lines .ts-line[data-i="${i}"]`)?.classList.add("ts-current");
+    if (caption && $("captions-toggle")?.checked !== false) {
+      const seg = segments[i];
+      caption.textContent = `${seg.speaker ? `${seg.speaker}: ` : ""}${shown(seg.text, latin)}`;
+      caption.classList.remove("d-none");
+    }
+  });
 
   function fail(message) {
     busy(false);
@@ -271,7 +501,7 @@ function init() {
     setStatus("Starting…");
     let result;
     try {
-      result = await call(cfg.url, "POST");
+      result = await call(cfg.url, "POST", { language: $("transcript-language")?.value || "auto" });
     } catch (_) {
       result = { ok: false, status: 0 };
     }
@@ -293,7 +523,7 @@ function init() {
     start();
   });
   $("btn-download-transcript")?.addEventListener("click", () => {
-    const body = segments.length ? timedText(segments) : $("transcript-text")?.textContent || "";
+    const body = segments.length ? timedText(segments, latin) : shown(plainText, latin);
     const header = `${cfg.title}${cfg.meta ? `\n${cfg.meta}` : ""}\n\n`;
     download(header + body, `${fileStem(cfg.title, cfg.date)}-transcript.txt`);
   });
@@ -311,14 +541,38 @@ function init() {
     );
     $("player")?.scrollIntoView({ behavior: "smooth", block: "center" });
   });
+  for (const format of ["srt", "vtt"]) {
+    $(`btn-download-${format}`)?.addEventListener("click", () => {
+      if (segments.length) {
+        download(subtitles(segments, format, latin), `${fileStem(cfg.title, cfg.date)}-subtitles.${format}`);
+      }
+    });
+  }
+  $("btn-script")?.addEventListener("click", toggleScript);
+  $("transcript-find")?.addEventListener("input", applyFilter);
+  $("btn-edit-transcript")?.addEventListener("click", () => {
+    setEditing(true);
+    redraw();
+    $("transcript-lines")?.querySelector(".ts-edit")?.focus();
+  });
+  $("btn-cancel-edit")?.addEventListener("click", () => {
+    setEditing(false);
+    redraw();
+  });
+  $("btn-save-edit")?.addEventListener("click", saveEdits);
+  $("captions-toggle")?.addEventListener("change", (e) => {
+    if (!e.currentTarget.checked) $("player-caption")?.classList.add("d-none");
+  });
   if (cfg.status === "ready") {
     loadInsights(cfg);
+    plainText = $("transcript-text")?.textContent || "";
+    $("btn-script")?.classList.toggle("d-none", !hasBangla(plainText));
     // The page shows the plain text at once; the timed lines come with one extra request.
     call(cfg.url, "GET")
       .then(({ ok, data }) => {
         if (ok && data && data.segments) {
           segments = data.segments;
-          renderTimeline(segments);
+          redraw();
         }
       })
       .catch(() => {});
