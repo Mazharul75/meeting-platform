@@ -33,3 +33,17 @@ services:
         sync: false
       - key: TRANSCRIPTION_WORKER_TOKEN
         sync: false
+      # Optional: email notifications. EMAIL_FROM + BREVO_API_KEY (free; HTTPS, works on the free
+      # plan, which blocks SMTP ports). SMTP_* only on a paid plan. All empty = no emails.
+      - key: EMAIL_FROM
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
